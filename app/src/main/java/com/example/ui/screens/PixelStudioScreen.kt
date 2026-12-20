@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.CanvasBackdrop
 import com.example.model.ExportBackground
+import com.example.model.ExportLayout
 import com.example.model.ExportScalePreset
 import com.example.model.MirrorMode
 import com.example.model.PixelTool
@@ -86,6 +87,7 @@ import com.example.ui.PixelStudioUiState
 import com.example.ui.components.CanvasSizeSheetContent
 import com.example.ui.components.ColorPickerSheetContent
 import com.example.ui.components.ExportSheetContent
+import com.example.ui.components.FrameStripBar
 import com.example.ui.components.PixelCanvasView
 import com.example.ui.components.TraceLayerSheetContent
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -109,6 +111,9 @@ private enum class StudioSheet { NONE, SIZE, TRACE, COLOR, EXPORT }
 fun PixelStudioScreen(
     uiState: PixelStudioUiState,
     pixels: IntArray,
+    previousFramePixels: IntArray?,
+    framePixelsProvider: (Int) -> IntArray?,
+    allFramesSnapshotProvider: () -> List<IntArray>,
     snackbarHostState: SnackbarHostState,
     onSelectTool: (PixelTool) -> Unit,
     onToggleFillRect: () -> Unit,
@@ -126,6 +131,13 @@ fun PixelStudioScreen(
     onStrokeMove: (Int, Int) -> Unit,
     onStrokeEnd: () -> Unit,
     onStrokeCancel: () -> Unit,
+    onSelectFrame: (Int) -> Unit,
+    onAddFrame: () -> Unit,
+    onDuplicateFrame: () -> Unit,
+    onDeleteFrame: () -> Unit,
+    onToggleOnionSkin: () -> Unit,
+    onTogglePlayback: () -> Unit,
+    onCyclePlaybackFps: () -> Unit,
     onLaunchPhotoPicker: () -> Unit,
     onToggleTraceVisibility: () -> Unit,
     onTraceOpacityChange: (Float) -> Unit,
@@ -134,6 +146,7 @@ fun PixelStudioScreen(
     onTransformTrace: (Float, Float, Float) -> Unit,
     onResetTraceTransform: () -> Unit,
     onRemoveTraceImage: () -> Unit,
+    onSelectExportLayout: (ExportLayout) -> Unit,
     onSelectExportBackground: (ExportBackground) -> Unit,
     onSelectExportScale: (ExportScalePreset) -> Unit,
     onSaveToPhotos: () -> Unit,
@@ -172,7 +185,6 @@ fun PixelStudioScreen(
 
             if (isWide) {
                 Row(modifier = Modifier.fillMaxSize()) {
-                    // Side Tool Rail for tablets/landscape
                     VerticalToolRail(
                         uiState = uiState,
                         onSelectTool = onSelectTool,
@@ -182,43 +194,69 @@ fun PixelStudioScreen(
                         onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
                     )
 
-                    // Center Canvas Stage
-                    Box(
+                    Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
                     ) {
-                        PixelCanvasView(
-                            pixels = pixels,
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            PixelCanvasView(
+                                pixels = pixels,
+                                canvasWidth = uiState.canvasWidth,
+                                canvasHeight = uiState.canvasHeight,
+                                canvasRevision = uiState.canvasRevision,
+                                onionSkinPixels = previousFramePixels,
+                                onionSkinRevision = uiState.onionSkinRevision,
+                                onionSkinEnabled = uiState.onionSkin.enabled && uiState.hasPreviousFrameGhost && !uiState.isPlaying,
+                                onionSkinOpacity = uiState.onionSkin.opacity,
+                                selectedTool = uiState.selectedTool,
+                                showGrid = uiState.showGrid,
+                                mirrorMode = uiState.mirrorMode,
+                                backdrop = uiState.backdrop,
+                                traceBitmap = uiState.traceBitmap,
+                                traceLayer = uiState.traceLayer,
+                                previewPoints = uiState.previewPoints,
+                                previewColor = uiState.previewColor,
+                                viewResetToken = uiState.viewResetToken,
+                                onZoomChanged = { currentZoom = it },
+                                onStrokeStart = onStrokeStart,
+                                onStrokeMove = onStrokeMove,
+                                onStrokeEnd = onStrokeEnd,
+                                onStrokeCancel = onStrokeCancel,
+                                onTransformTrace = onTransformTrace
+                            )
+                            CanvasOverlayBadges(
+                                uiState = uiState,
+                                zoom = currentZoom,
+                                onFitView = onRequestViewReset,
+                                onDoneAdjustTrace = { onToggleTraceAdjustMode(false) },
+                                onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                            )
+                        }
+
+                        FrameStripBar(
+                            frames = uiState.frames,
+                            activeFrameIndex = uiState.activeFrameIndex,
                             canvasWidth = uiState.canvasWidth,
                             canvasHeight = uiState.canvasHeight,
-                            canvasRevision = uiState.canvasRevision,
-                            selectedTool = uiState.selectedTool,
-                            showGrid = uiState.showGrid,
-                            mirrorMode = uiState.mirrorMode,
-                            backdrop = uiState.backdrop,
-                            traceBitmap = uiState.traceBitmap,
-                            traceLayer = uiState.traceLayer,
-                            previewPoints = uiState.previewPoints,
-                            previewColor = uiState.previewColor,
-                            viewResetToken = uiState.viewResetToken,
-                            onZoomChanged = { currentZoom = it },
-                            onStrokeStart = onStrokeStart,
-                            onStrokeMove = onStrokeMove,
-                            onStrokeEnd = onStrokeEnd,
-                            onStrokeCancel = onStrokeCancel,
-                            onTransformTrace = onTransformTrace
-                        )
-                        CanvasOverlayBadges(
-                            uiState = uiState,
-                            zoom = currentZoom,
-                            onFitView = onRequestViewReset,
-                            onDoneAdjustTrace = { onToggleTraceAdjustMode(false) },
-                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                            onionSkinEnabled = uiState.onionSkin.enabled,
+                            isPlaying = uiState.isPlaying,
+                            playbackFps = uiState.playbackFps,
+                            framePixelsProvider = framePixelsProvider,
+                            onSelectFrame = onSelectFrame,
+                            onAddFrame = onAddFrame,
+                            onDuplicateFrame = onDuplicateFrame,
+                            onDeleteFrame = onDeleteFrame,
+                            onToggleOnionSkin = onToggleOnionSkin,
+                            onTogglePlayback = onTogglePlayback,
+                            onCycleFps = onCyclePlaybackFps
                         )
                     }
 
-                    // Side Color Palette Strip
                     VerticalPaletteSidebar(
                         selectedColor = uiState.selectedColor,
                         palette = uiState.palette,
@@ -229,7 +267,6 @@ fun PixelStudioScreen(
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Full-bleed Canvas Stage
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -240,6 +277,10 @@ fun PixelStudioScreen(
                             canvasWidth = uiState.canvasWidth,
                             canvasHeight = uiState.canvasHeight,
                             canvasRevision = uiState.canvasRevision,
+                            onionSkinPixels = previousFramePixels,
+                            onionSkinRevision = uiState.onionSkinRevision,
+                            onionSkinEnabled = uiState.onionSkin.enabled && uiState.hasPreviousFrameGhost && !uiState.isPlaying,
+                            onionSkinOpacity = uiState.onionSkin.opacity,
                             selectedTool = uiState.selectedTool,
                             showGrid = uiState.showGrid,
                             mirrorMode = uiState.mirrorMode,
@@ -265,7 +306,24 @@ fun PixelStudioScreen(
                         )
                     }
 
-                    // Bottom Color + Tool Dock
+                    FrameStripBar(
+                        frames = uiState.frames,
+                        activeFrameIndex = uiState.activeFrameIndex,
+                        canvasWidth = uiState.canvasWidth,
+                        canvasHeight = uiState.canvasHeight,
+                        onionSkinEnabled = uiState.onionSkin.enabled,
+                        isPlaying = uiState.isPlaying,
+                        playbackFps = uiState.playbackFps,
+                        framePixelsProvider = framePixelsProvider,
+                        onSelectFrame = onSelectFrame,
+                        onAddFrame = onAddFrame,
+                        onDuplicateFrame = onDuplicateFrame,
+                        onDeleteFrame = onDeleteFrame,
+                        onToggleOnionSkin = onToggleOnionSkin,
+                        onTogglePlayback = onTogglePlayback,
+                        onCycleFps = onCyclePlaybackFps
+                    )
+
                     BottomStudioDock(
                         uiState = uiState,
                         onSelectColor = onSelectColor,
@@ -292,7 +350,7 @@ fun PixelStudioScreen(
                 StudioSheet.SIZE -> CanvasSizeSheetContent(
                     currentWidth = uiState.canvasWidth,
                     currentHeight = uiState.canvasHeight,
-                    hasDrawnPixels = uiState.drawnPixelCount > 0,
+                    hasDrawnPixels = uiState.frames.any { it.hasDrawnPixels },
                     backdrop = uiState.backdrop,
                     onSelectBackdrop = onSelectBackdrop,
                     onApplySize = onApplyCanvasSize,
@@ -318,20 +376,29 @@ fun PixelStudioScreen(
                     onAddCustomColor = onAddCustomColor,
                     onDismiss = { activeSheet = StudioSheet.NONE }
                 )
-                StudioSheet.EXPORT -> ExportSheetContent(
-                    pixels = pixels,
-                    canvasWidth = uiState.canvasWidth,
-                    canvasHeight = uiState.canvasHeight,
-                    hasTraceImage = uiState.traceLayer.hasImage,
-                    exportBackground = uiState.exportBackground,
-                    exportScale = uiState.exportScale,
-                    isExporting = uiState.isExporting,
-                    onSelectBackground = onSelectExportBackground,
-                    onSelectScale = onSelectExportScale,
-                    onSaveToPhotos = onSaveToPhotos,
-                    onSharePng = onSharePng,
-                    onDismiss = { activeSheet = StudioSheet.NONE }
-                )
+                StudioSheet.EXPORT -> {
+                    val snapshotFrames = remember(uiState.canvasRevision, uiState.frames.size) {
+                        allFramesSnapshotProvider()
+                    }
+                    ExportSheetContent(
+                        allFrames = snapshotFrames,
+                        activeFrameIndex = uiState.activeFrameIndex,
+                        canvasWidth = uiState.canvasWidth,
+                        canvasHeight = uiState.canvasHeight,
+                        canvasRevision = uiState.canvasRevision,
+                        hasTraceImage = uiState.traceLayer.hasImage,
+                        exportLayout = uiState.exportLayout,
+                        exportBackground = uiState.exportBackground,
+                        exportScale = uiState.exportScale,
+                        isExporting = uiState.isExporting,
+                        onSelectLayout = onSelectExportLayout,
+                        onSelectBackground = onSelectExportBackground,
+                        onSelectScale = onSelectExportScale,
+                        onSaveToPhotos = onSaveToPhotos,
+                        onSharePng = onSharePng,
+                        onDismiss = { activeSheet = StudioSheet.NONE }
+                    )
+                }
                 StudioSheet.NONE -> Unit
             }
         }
@@ -365,7 +432,6 @@ private fun StudioTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Canvas Size Pill (tap to resize/new 2x2..128x128)
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = StudioCardBg,
@@ -485,7 +551,6 @@ private fun CanvasOverlayBadges(
             .fillMaxSize()
             .padding(10.dp)
     ) {
-        // Top-left status chip (zoom + live pixel coordinate)
         Surface(
             shape = CircleShape,
             color = StudioRailBg.copy(alpha = 0.86f),
@@ -503,6 +568,14 @@ private fun CanvasOverlayBadges(
                     fontSize = 11.sp,
                     color = StudioInk
                 )
+                if (uiState.frames.size > 1) {
+                    Text(
+                        text = "F${uiState.activeFrameIndex + 1}/${uiState.frames.size}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        color = StudioMint
+                    )
+                }
                 uiState.lastPointerCoord?.let { pt ->
                     Text(
                         text = "${pt.x},${pt.y}",
@@ -522,7 +595,6 @@ private fun CanvasOverlayBadges(
             }
         }
 
-        // Top-right quick fit button
         IconButton(
             onClick = onFitView,
             modifier = Modifier
@@ -541,7 +613,6 @@ private fun CanvasOverlayBadges(
             )
         }
 
-        // Trace Adjust Mode Banner
         AnimatedVisibility(
             visible = uiState.traceLayer.adjustMode && uiState.traceLayer.hasImage,
             modifier = Modifier.align(Alignment.BottomCenter)
@@ -568,9 +639,8 @@ private fun CanvasOverlayBadges(
             }
         }
 
-        // Subtle hint chip when canvas is completely blank & no trace loaded
         AnimatedVisibility(
-            visible = !uiState.traceLayer.hasImage && uiState.drawnPixelCount == 0,
+            visible = !uiState.traceLayer.hasImage && uiState.drawnPixelCount == 0 && uiState.frames.size == 1,
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Surface(
@@ -624,16 +694,14 @@ private fun BottomStudioDock(
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = StudioHairline.copy(alpha = 0.7f))
 
-            // Quick Color Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Active color picker button
                 Box(
                     modifier = Modifier
                         .size(48.dp)
@@ -653,7 +721,6 @@ private fun BottomStudioDock(
                     )
                 }
 
-                // Quick swatches
                 val quickColors = remember(uiState.recentColors, uiState.palette) {
                     (uiState.recentColors + uiState.palette).distinct().take(16)
                 }
@@ -695,7 +762,6 @@ private fun BottomStudioDock(
 
             HorizontalDivider(color = StudioHairline.copy(alpha = 0.45f))
 
-            // Primary Tool Row (48dp minimum touch targets)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -704,86 +770,23 @@ private fun BottomStudioDock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                ToolButton(Icons.Default.Edit, "Draw", uiState.selectedTool == PixelTool.PENCIL && !uiState.traceLayer.adjustMode, "tool_pencil") { onSelectTool(PixelTool.PENCIL) }
+                ToolButton(Icons.Default.AutoFixHigh, "Erase", uiState.selectedTool == PixelTool.ERASER && !uiState.traceLayer.adjustMode, "tool_eraser") { onSelectTool(PixelTool.ERASER) }
+                ToolButton(Icons.Default.FormatColorFill, "Fill", uiState.selectedTool == PixelTool.FILL && !uiState.traceLayer.adjustMode, "tool_fill") { onSelectTool(PixelTool.FILL) }
+                ToolButton(Icons.Default.HorizontalRule, "Line", uiState.selectedTool == PixelTool.LINE && !uiState.traceLayer.adjustMode, "tool_line") { onSelectTool(PixelTool.LINE) }
                 ToolButton(
-                    icon = Icons.Default.Edit,
-                    label = "Draw",
-                    selected = uiState.selectedTool == PixelTool.PENCIL && !uiState.traceLayer.adjustMode,
-                    testTag = "tool_pencil",
-                    onClick = { onSelectTool(PixelTool.PENCIL) }
-                )
-                ToolButton(
-                    icon = Icons.Default.AutoFixHigh,
-                    label = "Erase",
-                    selected = uiState.selectedTool == PixelTool.ERASER && !uiState.traceLayer.adjustMode,
-                    testTag = "tool_eraser",
-                    onClick = { onSelectTool(PixelTool.ERASER) }
-                )
-                ToolButton(
-                    icon = Icons.Default.FormatColorFill,
-                    label = "Fill",
-                    selected = uiState.selectedTool == PixelTool.FILL && !uiState.traceLayer.adjustMode,
-                    testTag = "tool_fill",
-                    onClick = { onSelectTool(PixelTool.FILL) }
-                )
-                ToolButton(
-                    icon = Icons.Default.HorizontalRule,
-                    label = "Line",
-                    selected = uiState.selectedTool == PixelTool.LINE && !uiState.traceLayer.adjustMode,
-                    testTag = "tool_line",
-                    onClick = { onSelectTool(PixelTool.LINE) }
-                )
-                ToolButton(
-                    icon = if (uiState.fillRectangle) Icons.Default.Square else Icons.Default.CropSquare,
-                    label = if (uiState.fillRectangle) "Rect+" else "Rect",
-                    selected = uiState.selectedTool == PixelTool.RECT && !uiState.traceLayer.adjustMode,
-                    testTag = "tool_rect",
-                    onClick = {
-                        if (uiState.selectedTool == PixelTool.RECT) {
-                            onToggleFillRect()
-                        } else {
-                            onSelectTool(PixelTool.RECT)
-                        }
-                    }
-                )
-                ToolButton(
-                    icon = Icons.Default.Colorize,
-                    label = "Pick",
-                    selected = uiState.selectedTool == PixelTool.EYEDROPPER,
-                    testTag = "tool_eyedropper",
-                    onClick = { onSelectTool(PixelTool.EYEDROPPER) }
-                )
-                ToolButton(
-                    icon = Icons.Default.PanTool,
-                    label = "Pan",
-                    selected = uiState.selectedTool == PixelTool.PAN,
-                    testTag = "tool_pan",
-                    onClick = { onSelectTool(PixelTool.PAN) }
-                )
-                ToolButton(
-                    icon = Icons.Default.Layers,
-                    label = "Trace",
-                    selected = uiState.traceLayer.hasImage,
-                    accentColor = StudioSky,
-                    accentBg = StudioSkyDark,
-                    testTag = "tool_trace",
-                    onClick = onOpenTraceSheet
-                )
-                ToolButton(
-                    icon = Icons.Default.Grid4x4,
-                    label = "Grid",
-                    selected = uiState.showGrid,
-                    testTag = "tool_grid",
-                    onClick = onToggleGrid
-                )
-                ToolButton(
-                    icon = Icons.Default.Flip,
-                    label = uiState.mirrorMode.label,
-                    selected = uiState.mirrorMode != MirrorMode.OFF,
-                    accentColor = StudioSky,
-                    accentBg = StudioSkyDark,
-                    testTag = "tool_mirror",
-                    onClick = onCycleMirrorMode
-                )
+                    if (uiState.fillRectangle) Icons.Default.Square else Icons.Default.CropSquare,
+                    if (uiState.fillRectangle) "Rect+" else "Rect",
+                    uiState.selectedTool == PixelTool.RECT && !uiState.traceLayer.adjustMode,
+                    "tool_rect"
+                ) {
+                    if (uiState.selectedTool == PixelTool.RECT) onToggleFillRect() else onSelectTool(PixelTool.RECT)
+                }
+                ToolButton(Icons.Default.Colorize, "Pick", uiState.selectedTool == PixelTool.EYEDROPPER, "tool_eyedropper") { onSelectTool(PixelTool.EYEDROPPER) }
+                ToolButton(Icons.Default.PanTool, "Pan", uiState.selectedTool == PixelTool.PAN, "tool_pan") { onSelectTool(PixelTool.PAN) }
+                ToolButton(Icons.Default.Layers, "Trace", uiState.traceLayer.hasImage, "tool_trace", StudioSky, StudioSkyDark, onOpenTraceSheet)
+                ToolButton(Icons.Default.Grid4x4, "Grid", uiState.showGrid, "tool_grid", onClick = onToggleGrid)
+                ToolButton(Icons.Default.Flip, uiState.mirrorMode.label, uiState.mirrorMode != MirrorMode.OFF, "tool_mirror", StudioSky, StudioSkyDark, onCycleMirrorMode)
             }
         }
     }

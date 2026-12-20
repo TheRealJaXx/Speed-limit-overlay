@@ -218,8 +218,48 @@ object PixelEngine {
     }
 
     /**
+     * Places every frame side-by-side horizontally in a single row (frame 0 at x=0,
+     * frame 1 at x=frameWidth, etc.) — never stacked on top of each other.
+     * Strictly uses drawn pixel arrays (no trace image, onion ghost, or grid lines).
+     */
+    fun composeSpriteSheetPixels(
+        frames: List<IntArray>,
+        frameWidth: Int,
+        frameHeight: Int,
+        backgroundArgb: Int?
+    ): IntArray {
+        val safeFrameCount = frames.size.coerceAtLeast(1)
+        val sheetWidth = frameWidth * safeFrameCount
+        val out = IntArray(sheetWidth * frameHeight)
+
+        if (frames.isEmpty()) {
+            if (backgroundArgb != null) out.fill(backgroundArgb)
+            return out
+        }
+
+        for (frameIndex in frames.indices) {
+            val framePixels = frames[frameIndex]
+            val offsetX = frameIndex * frameWidth
+            for (y in 0 until frameHeight) {
+                val srcRowStart = y * frameWidth
+                val dstRowStart = y * sheetWidth + offsetX
+                for (x in 0 until frameWidth) {
+                    val srcIdx = srcRowStart + x
+                    val fg = if (srcIdx < framePixels.size) framePixels[srcIdx] else 0
+                    out[dstRowStart + x] = if (backgroundArgb == null) {
+                        fg
+                    } else {
+                        alphaBlendOver(fg, backgroundArgb)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
      * Builds an ARGB pixel array strictly from the drawn pixel layer (never including
-     * any trace reference image, checkerboard, or grid lines).
+     * any trace reference image, onion-skin ghost, checkerboard, or grid lines).
      */
     fun composeExportPixels(
         drawnPixels: IntArray,

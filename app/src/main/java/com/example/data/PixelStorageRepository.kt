@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.example.model.CanvasConstraints
 import com.example.model.ExportBackground
+import com.example.model.ExportLayout
 import com.example.model.ExportScalePreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,7 +35,8 @@ import kotlin.math.roundToInt
 data class SavedDraft(
     val width: Int,
     val height: Int,
-    val pixels: IntArray
+    val activeFrameIndex: Int,
+    val frames: List<IntArray>
 )
 
 sealed class ExportResult {
@@ -54,16 +56,26 @@ class PixelStorageRepository(private val context: Context) {
     private val exportCacheDir: File
         get() = File(context.cacheDir, "exports").apply { mkdirs() }
 
-    suspend fun saveDraft(width: Int, height: Int, pixels: IntArray) = withContext(Dispatchers.IO) {
+    suspend fun saveDraft(
+        width: Int,
+        height: Int,
+        activeFrameIndex: Int,
+        frames: List<IntArray>
+    ) = withContext(Dispatchers.IO) {
+        if (frames.isEmpty()) return@withContext
         val temp = File(context.filesDir, "active_draft.pix.tmp")
         runCatching {
             DataOutputStream(BufferedOutputStream(FileOutputStream(temp))).use { out ->
-                out.writeInt(MAGIC_HEADER)
+                out.writeInt(MAGIC_HEADER_V2)
                 out.writeInt(width)
                 out.writeInt(height)
-                out.writeInt(pixels.size)
-                for (c in pixels) {
-                    out.writeInt(c)
+                out.writeInt(activeFrameIndex.coerceIn(0, frames.lastIndex))
+                out.writeInt(frames.size)
+                for (frame in frames) {
+                    out.writeInt(frame.size)
+                    for (c in frame) {
+                        out.writeInt(c)
+                    }
                 }
             }
             if (draftFile.exists()) draftFile.delete()
@@ -77,30 +89,57 @@ class PixelStorageRepository(private val context: Context) {
         runCatching {
             DataInputStream(BufferedInputStream(FileInputStream(file))).use { input ->
                 val magic = input.readInt()
-                if (magic != MAGIC_HEADER) return@withContext null
-                val w = input.readInt()
-                val h = input.readInt()
-                val count = input.readInt()
-                if (w !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
-                    h !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
-                    count != w * h
-                ) {
-                    return@withContext null
+                when (magic) {
+                    MAGIC_HEADER_V2 -> {
+                        val w = input.readInt()
+                        val h = input.readInt()
+                        val activeIdx = input.readInt()
+                        val frameCount = input.readInt()
+                        if (w !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
+                            h !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
+                            frameCount !in 1..64
+                        ) {
+                            return@withContext null
+                        }
+                        val frames = ArrayList<IntArray>(frameCount)
+                        repeat(frameCount) {
+                            val count = input.readInt()
+                            if (count != w * h) return@withContext null
+                            val pixels = IntArray(count)
+                            for (i in 0 until count) {
+                                pixels[i] = input.readInt()
+                            }
+                            frames.add(pixels)
+                        }
+                        SavedDraft(
+                            width = w,
+                            height = h,
+                            activeFrameIndex = activeIdx.coerceIn(0, frames.lastIndex),
+                            frames = frames
+                        )
+                    }
+                    MAGIC_HEADER_V1 -> {
+                        val w = input.readInt()
+                        val h = input.readInt()
+                        val count = input.readInt()
+                        if (w !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
+                            h !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
+                            count != w * h
+                        ) {
+                            return@withContext null
+                        }
+                        val pixels = IntArray(count)
+                        for (i in 0 until count) {
+                            pixels[i] = input.readInt()
+                        }
+                        SavedDraft(width = w, height = h, activeFrameIndex = 0, frames = listOf(pixels))
+                    }
+                    else -> null
                 }
-                val pixels = IntArray(count)
-                for (i in 0 until count) {
-                    pixels[i] = input.readInt()
-                }
-                SavedDraft(width = w, height = h, pixels = pixels)
             }
         }.getOrNull()
     }
 
-    /**
-     * Imports a user-selected reference image via zero-permission Photo Picker URI,
-     * downsamples safely (max 1280px), and caches an app-private copy strictly for tracing.
-     * This bitmap is NEVER merged into the pixel drawing buffer or exported PNG.
-     */
     suspend fun importTraceImage(uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
             val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -163,13 +202,15 @@ class PixelStorageRepository(private val context: Context) {
     }
 
     /**
-     * Renders ONLY the drawn pixel IntArray into a crisp nearest-neighbor Bitmap.
-     * Trace image, checkerboard, and grid lines are completely absent by construction.
+     * Renders either the active frame OR a horizontal side-by-side sprite sheet PNG.
+     * Trace image, onion-skin ghost, checkerboard, and grid lines are strictly excluded.
      */
     fun renderCleanExportBitmap(
-        drawnPixels: IntArray,
-        width: Int,
-        height: Int,
+        frames: List<IntArray>,
+        activeFrameIndex: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+        layout: ExportLayout,
         background: ExportBackground,
         scalePreset: ExportScalePreset
     ): Bitmap {
@@ -178,21 +219,33 @@ class PixelStorageRepository(private val context: Context) {
             ExportBackground.WHITE -> 0xFFFFFFFF.toInt()
             ExportBackground.BLACK -> 0xFF000000.toInt()
         }
-        val composed = PixelEngine.composeExportPixels(drawnPixels, width, height, bgArgb)
-        val rawBitmap = Bitmap.createBitmap(composed, width, height, Bitmap.Config.ARGB_8888)
 
-        val factor = when (scalePreset) {
+        val (composed, rawW, rawH) = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
+            val sheet = PixelEngine.composeSpriteSheetPixels(frames, frameWidth, frameHeight, bgArgb)
+            Triple(sheet, frameWidth * frames.size, frameHeight)
+        } else {
+            val idx = activeFrameIndex.coerceIn(0, (frames.size - 1).coerceAtLeast(0))
+            val single = frames.getOrElse(idx) { IntArray(frameWidth * frameHeight) }
+            Triple(PixelEngine.composeExportPixels(single, frameWidth, frameHeight, bgArgb), frameWidth, frameHeight)
+        }
+
+        val rawBitmap = Bitmap.createBitmap(composed, rawW, rawH, Bitmap.Config.ARGB_8888)
+
+        val desiredFactor = when (scalePreset) {
             ExportScalePreset.X1 -> 1
             ExportScalePreset.X4 -> 4
             ExportScalePreset.X8 -> 8
             ExportScalePreset.X16 -> 16
-            ExportScalePreset.AUTO_1024 -> PixelEngine.computeExportFactor(width, height, null)
+            ExportScalePreset.AUTO_1024 -> PixelEngine.computeExportFactor(frameWidth, frameHeight, null)
         }
+        // Guard against excessively huge bitmaps on long 128px sprite sheets
+        val maxAllowedFactor = (MAX_EXPORT_WIDTH_PX / rawW).coerceAtLeast(1)
+        val factor = desiredFactor.coerceAtMost(maxAllowedFactor)
 
         if (factor <= 1) return rawBitmap
 
-        val outW = width * factor
-        val outH = height * factor
+        val outW = rawW * factor
+        val outH = rawH * factor
         val scaled = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(scaled)
         val paint = Paint().apply {
@@ -202,7 +255,7 @@ class PixelStorageRepository(private val context: Context) {
         }
         canvas.drawBitmap(
             rawBitmap,
-            Rect(0, 0, width, height),
+            Rect(0, 0, rawW, rawH),
             Rect(0, 0, outW, outH),
             paint
         )
@@ -211,20 +264,26 @@ class PixelStorageRepository(private val context: Context) {
     }
 
     suspend fun saveExportToGallery(
-        drawnPixels: IntArray,
-        width: Int,
-        height: Int,
+        frames: List<IntArray>,
+        activeFrameIndex: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+        layout: ExportLayout,
         background: ExportBackground,
         scalePreset: ExportScalePreset
     ): ExportResult = withContext(Dispatchers.IO) {
         val bitmap = runCatching {
-            renderCleanExportBitmap(drawnPixels, width, height, background, scalePreset)
+            renderCleanExportBitmap(frames, activeFrameIndex, frameWidth, frameHeight, layout, background, scalePreset)
         }.getOrElse {
             return@withContext ExportResult.Failure("Could not render image: ${it.localizedMessage}")
         }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "pixtrace_${width}x${height}_${timestamp}.png"
+        val fileName = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
+            "pixtrace_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}.png"
+        } else {
+            "pixtrace_${frameWidth}x${frameHeight}_${timestamp}.png"
+        }
         val outW = bitmap.width
         val outH = bitmap.height
 
@@ -256,7 +315,6 @@ class PixelStorageRepository(private val context: Context) {
 
                 ExportResult.SavedToGallery(fileName = fileName, outputWidth = outW, outputHeight = outH)
             } else {
-                // On Android 7–9 without legacy broad storage permission, fall back cleanly to Share Sheet
                 val outFile = File(exportCacheDir, fileName)
                 FileOutputStream(outFile).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
@@ -276,26 +334,31 @@ class PixelStorageRepository(private val context: Context) {
     }
 
     suspend fun prepareSharePng(
-        drawnPixels: IntArray,
-        width: Int,
-        height: Int,
+        frames: List<IntArray>,
+        activeFrameIndex: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+        layout: ExportLayout,
         background: ExportBackground,
         scalePreset: ExportScalePreset
     ): ExportResult = withContext(Dispatchers.IO) {
         val bitmap = runCatching {
-            renderCleanExportBitmap(drawnPixels, width, height, background, scalePreset)
+            renderCleanExportBitmap(frames, activeFrameIndex, frameWidth, frameHeight, layout, background, scalePreset)
         }.getOrElse {
             return@withContext ExportResult.Failure("Could not render image: ${it.localizedMessage}")
         }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "pixtrace_${width}x${height}_${timestamp}.png"
+        val fileName = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
+            "pixtrace_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}.png"
+        } else {
+            "pixtrace_${frameWidth}x${frameHeight}_${timestamp}.png"
+        }
         val outFile = File(exportCacheDir, fileName)
         val outW = bitmap.width
         val outH = bitmap.height
 
         try {
-            // Keep export cache tidy
             exportCacheDir.listFiles()?.forEach { old ->
                 if (old.isFile && System.currentTimeMillis() - old.lastModified() > 3_600_000L) {
                     old.delete()
@@ -320,7 +383,9 @@ class PixelStorageRepository(private val context: Context) {
     }
 
     companion object {
-        private const val MAGIC_HEADER = 0x50495831 // "PIX1"
+        private const val MAGIC_HEADER_V1 = 0x50495831 // "PIX1"
+        private const val MAGIC_HEADER_V2 = 0x50495832 // "PIX2"
         private const val MAX_TRACE_DIMENSION = 1280
+        private const val MAX_EXPORT_WIDTH_PX = 8192
     }
 }

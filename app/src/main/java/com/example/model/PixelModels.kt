@@ -44,6 +44,23 @@ enum class ExportScalePreset(val label: String) {
     AUTO_1024("Auto 1024px")
 }
 
+enum class ExportLayout(val label: String) {
+    SINGLE_FRAME("Current Frame"),
+    SPRITE_SHEET("Sprite Sheet")
+}
+
+data class FrameSummary(
+    val id: Long,
+    val index: Int,
+    val revision: Long,
+    val hasDrawnPixels: Boolean
+)
+
+data class OnionSkinState(
+    val enabled: Boolean = true,
+    val opacity: Float = 0.28f
+)
+
 data class GridPoint(val x: Int, val y: Int)
 
 data class PixelStrokeDiff(

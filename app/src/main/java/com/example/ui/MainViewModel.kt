@@ -12,9 +12,12 @@ import com.example.model.CanvasBackdrop
 import com.example.model.CanvasConstraints
 import com.example.model.DefaultPalette
 import com.example.model.ExportBackground
+import com.example.model.ExportLayout
 import com.example.model.ExportScalePreset
+import com.example.model.FrameSummary
 import com.example.model.GridPoint
 import com.example.model.MirrorMode
+import com.example.model.OnionSkinState
 import com.example.model.PixelStrokeDiff
 import com.example.model.PixelTool
 import com.example.model.TraceFitMode
@@ -35,11 +38,26 @@ sealed class StudioEvent {
     data class SharePng(val uri: Uri, val fileName: String) : StudioEvent()
 }
 
+private class FrameBuffer(
+    val id: Long,
+    var pixels: IntArray,
+    var revision: Long = 0L,
+    val undoStack: ArrayDeque<PixelStrokeDiff> = ArrayDeque(),
+    val redoStack: ArrayDeque<PixelStrokeDiff> = ArrayDeque()
+)
+
 data class PixelStudioUiState(
     val canvasWidth: Int = CanvasConstraints.DEFAULT_SIZE,
     val canvasHeight: Int = CanvasConstraints.DEFAULT_SIZE,
+    val frames: List<FrameSummary> = listOf(FrameSummary(id = 1L, index = 0, revision = 0L, hasDrawnPixels = false)),
+    val activeFrameIndex: Int = 0,
     val canvasRevision: Long = 0L,
     val drawnPixelCount: Int = 0,
+    val onionSkin: OnionSkinState = OnionSkinState(),
+    val onionSkinRevision: Long = 0L,
+    val hasPreviousFrameGhost: Boolean = false,
+    val isPlaying: Boolean = false,
+    val playbackFps: Int = 6,
     val selectedTool: PixelTool = PixelTool.PENCIL,
     val fillRectangle: Boolean = false,
     val selectedColor: Int = 0xFFFF6B6B.toInt(),
@@ -52,6 +70,7 @@ data class PixelStudioUiState(
     val canRedo: Boolean = false,
     val traceLayer: TraceLayerState = TraceLayerState(),
     val traceBitmap: Bitmap? = null,
+    val exportLayout: ExportLayout = ExportLayout.SINGLE_FRAME,
     val exportBackground: ExportBackground = ExportBackground.TRANSPARENT,
     val exportScale: ExportScalePreset = ExportScalePreset.AUTO_1024,
     val isExporting: Boolean = false,
@@ -65,13 +84,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = PixelStorageRepository(application)
 
-    private var _pixels: IntArray = IntArray(CanvasConstraints.DEFAULT_SIZE * CanvasConstraints.DEFAULT_SIZE)
-    val pixels: IntArray get() = _pixels
+    private var nextFrameId = 2L
+    private val frameBuffers = mutableListOf(
+        FrameBuffer(
+            id = 1L,
+            pixels = IntArray(CanvasConstraints.DEFAULT_SIZE * CanvasConstraints.DEFAULT_SIZE)
+        )
+    )
+    private var activeFrameIdx = 0
 
-    private val undoStack = ArrayDeque<PixelStrokeDiff>()
-    private val redoStack = ArrayDeque<PixelStrokeDiff>()
+    private val activeBuffer: FrameBuffer
+        get() = frameBuffers[activeFrameIdx.coerceIn(0, frameBuffers.lastIndex)]
 
-    // Active drag stroke buffer (merges duplicate writes per stroke cleanly)
+    val pixels: IntArray
+        get() = activeBuffer.pixels
+
+    val previousFramePixels: IntArray?
+        get() = if (activeFrameIdx > 0) frameBuffers[activeFrameIdx - 1].pixels else null
+
+    fun framePixelsAt(index: Int): IntArray? = frameBuffers.getOrNull(index)?.pixels
+
+    fun snapshotAllFrames(): List<IntArray> = frameBuffers.map { it.pixels.copyOf() }
+
     private var strokeActive = false
     private var strokeOriginalColors = HashMap<Int, Int>()
     private var strokeNewColors = HashMap<Int, Int>()
@@ -79,6 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var shapeStartPoint: GridPoint? = null
 
     private var autoSaveJob: Job? = null
+    private var playbackJob: Job? = null
 
     private val _uiState = MutableStateFlow(PixelStudioUiState())
     val uiState: StateFlow<PixelStudioUiState> = _uiState.asStateFlow()
@@ -89,14 +124,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             val draft = storage.loadDraft()
-            if (draft != null) {
-                _pixels = draft.pixels
-                _uiState.update {
-                    it.copy(
+            if (draft != null && draft.frames.isNotEmpty()) {
+                frameBuffers.clear()
+                nextFrameId = 1L
+                draft.frames.forEach { buf ->
+                    frameBuffers.add(FrameBuffer(id = nextFrameId++, pixels = buf))
+                }
+                activeFrameIdx = draft.activeFrameIndex.coerceIn(0, frameBuffers.lastIndex)
+                _uiState.update { state ->
+                    state.copy(
                         canvasWidth = draft.width,
                         canvasHeight = draft.height,
-                        canvasRevision = it.canvasRevision + 1,
-                        drawnPixelCount = PixelEngine.countDrawnPixels(_pixels)
+                        activeFrameIndex = activeFrameIdx,
+                        frames = buildFrameSummaries(),
+                        canvasRevision = state.canvasRevision + 1,
+                        onionSkinRevision = state.onionSkinRevision + 1,
+                        hasPreviousFrameGhost = activeFrameIdx > 0,
+                        drawnPixelCount = PixelEngine.countDrawnPixels(activeBuffer.pixels),
+                        exportLayout = if (frameBuffers.size > 1) ExportLayout.SPRITE_SHEET else ExportLayout.SINGLE_FRAME
                     )
                 }
             }
@@ -112,7 +157,171 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Multi-Frame Sprite Sheet Controls ---
+
+    fun addFrame() {
+        stopPlayback()
+        onStrokeCancel()
+        if (frameBuffers.size >= MAX_FRAMES) {
+            emitMessage("Maximum of $MAX_FRAMES frames reached")
+            return
+        }
+        val state = _uiState.value
+        val insertAt = (activeFrameIdx + 1).coerceIn(0, frameBuffers.size)
+        val newFrame = FrameBuffer(
+            id = nextFrameId++,
+            pixels = IntArray(state.canvasWidth * state.canvasHeight)
+        )
+        frameBuffers.add(insertAt, newFrame)
+        activeFrameIdx = insertAt
+        syncFrameUiState(suggestSpriteSheet = true)
+        scheduleAutoSave()
+        emitMessage("Frame ${activeFrameIdx + 1} added — previous frame ghost shown")
+    }
+
+    fun duplicateCurrentFrame() {
+        stopPlayback()
+        onStrokeCancel()
+        if (frameBuffers.size >= MAX_FRAMES) {
+            emitMessage("Maximum of $MAX_FRAMES frames reached")
+            return
+        }
+        val insertAt = (activeFrameIdx + 1).coerceIn(0, frameBuffers.size)
+        val copy = FrameBuffer(
+            id = nextFrameId++,
+            pixels = activeBuffer.pixels.copyOf()
+        )
+        frameBuffers.add(insertAt, copy)
+        activeFrameIdx = insertAt
+        syncFrameUiState(suggestSpriteSheet = true)
+        scheduleAutoSave()
+        emitMessage("Duplicated to frame ${activeFrameIdx + 1}")
+    }
+
+    fun selectFrame(index: Int) {
+        if (index !in frameBuffers.indices) return
+        if (index == activeFrameIdx) return
+        onStrokeCancel()
+        activeFrameIdx = index
+        syncFrameUiState(suggestSpriteSheet = false)
+        scheduleAutoSave()
+    }
+
+    fun deleteCurrentFrame() {
+        stopPlayback()
+        onStrokeCancel()
+        if (frameBuffers.size <= 1) {
+            emitMessage("Need at least one frame")
+            return
+        }
+        val removed = activeFrameIdx + 1
+        frameBuffers.removeAt(activeFrameIdx)
+        activeFrameIdx = activeFrameIdx.coerceIn(0, frameBuffers.lastIndex)
+        syncFrameUiState(suggestSpriteSheet = false)
+        if (frameBuffers.size == 1) {
+            _uiState.update { it.copy(exportLayout = ExportLayout.SINGLE_FRAME) }
+        }
+        scheduleAutoSave()
+        emitMessage("Removed frame $removed")
+    }
+
+    fun toggleOnionSkin() {
+        _uiState.update {
+            it.copy(onionSkin = it.onionSkin.copy(enabled = !it.onionSkin.enabled))
+        }
+    }
+
+    fun setOnionSkinOpacity(opacity: Float) {
+        _uiState.update {
+            it.copy(onionSkin = it.onionSkin.copy(opacity = opacity.coerceIn(0.05f, 0.85f)))
+        }
+    }
+
+    fun togglePlayback() {
+        if (_uiState.value.isPlaying) {
+            stopPlayback()
+            return
+        }
+        if (frameBuffers.size < 2) {
+            emitMessage("Add a second frame to preview animation")
+            return
+        }
+        onStrokeCancel()
+        _uiState.update { it.copy(isPlaying = true) }
+        playbackJob = viewModelScope.launch {
+            while (_uiState.value.isPlaying && frameBuffers.size > 1) {
+                val fps = _uiState.value.playbackFps.coerceIn(1, 24)
+                delay((1000L / fps).coerceAtLeast(40L))
+                activeFrameIdx = (activeFrameIdx + 1) % frameBuffers.size
+                _uiState.update { state ->
+                    state.copy(
+                        activeFrameIndex = activeFrameIdx,
+                        canvasRevision = state.canvasRevision + 1,
+                        hasPreviousFrameGhost = false,
+                        drawnPixelCount = PixelEngine.countDrawnPixels(activeBuffer.pixels),
+                        canUndo = activeBuffer.undoStack.isNotEmpty(),
+                        canRedo = activeBuffer.redoStack.isNotEmpty()
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopPlayback() {
+        playbackJob?.cancel()
+        playbackJob = null
+        if (_uiState.value.isPlaying) {
+            _uiState.update {
+                it.copy(
+                    isPlaying = false,
+                    hasPreviousFrameGhost = activeFrameIdx > 0,
+                    onionSkinRevision = it.onionSkinRevision + 1
+                )
+            }
+        }
+    }
+
+    fun cyclePlaybackFps() {
+        val speeds = listOf(4, 6, 8, 12)
+        val current = _uiState.value.playbackFps
+        val next = speeds[(speeds.indexOf(current) + 1) % speeds.size]
+        _uiState.update { it.copy(playbackFps = next) }
+    }
+
+    private fun buildFrameSummaries(): List<FrameSummary> = frameBuffers.mapIndexed { idx, buf ->
+        FrameSummary(
+            id = buf.id,
+            index = idx,
+            revision = buf.revision,
+            hasDrawnPixels = PixelEngine.hasAnyDrawnPixels(buf.pixels)
+        )
+    }
+
+    private fun syncFrameUiState(suggestSpriteSheet: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                frames = buildFrameSummaries(),
+                activeFrameIndex = activeFrameIdx,
+                canvasRevision = state.canvasRevision + 1,
+                onionSkinRevision = state.onionSkinRevision + 1,
+                hasPreviousFrameGhost = activeFrameIdx > 0,
+                drawnPixelCount = PixelEngine.countDrawnPixels(activeBuffer.pixels),
+                canUndo = activeBuffer.undoStack.isNotEmpty(),
+                canRedo = activeBuffer.redoStack.isNotEmpty(),
+                previewPoints = emptyList(),
+                exportLayout = if (suggestSpriteSheet && frameBuffers.size > 1) {
+                    ExportLayout.SPRITE_SHEET
+                } else {
+                    state.exportLayout
+                }
+            )
+        }
+    }
+
+    // --- Tools & Palette ---
+
     fun selectTool(tool: PixelTool) {
+        stopPlayback()
         _uiState.update {
             it.copy(
                 selectedTool = tool,
@@ -180,15 +389,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Drawing Gesture Handlers ---
 
     fun onStrokeStart(x: Int, y: Int) {
+        stopPlayback()
         val state = _uiState.value
         val w = state.canvasWidth
         val h = state.canvasHeight
         if (x !in 0 until w || y !in 0 until h) return
+        val buf = activeBuffer
 
         when (state.selectedTool) {
             PixelTool.PAN -> return
             PixelTool.EYEDROPPER -> {
-                val picked = _pixels[y * w + x]
+                val picked = buf.pixels[y * w + x]
                 if ((picked ushr 24) != 0) {
                     selectColor(picked)
                     emitMessage("Picked ${PixelEngine.formatHex(picked)}")
@@ -199,7 +410,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             PixelTool.FILL -> {
                 val indices = PixelEngine.floodFillIndices(
-                    pixels = _pixels,
+                    pixels = buf.pixels,
                     width = w,
                     height = h,
                     startX = x,
@@ -207,10 +418,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     replacementColor = state.selectedColor
                 )
                 if (indices.isNotEmpty()) {
-                    val before = IntArray(indices.size) { _pixels[indices[it]] }
+                    val before = IntArray(indices.size) { buf.pixels[indices[it]] }
                     val after = IntArray(indices.size) { state.selectedColor }
                     for (idx in indices) {
-                        _pixels[idx] = state.selectedColor
+                        buf.pixels[idx] = state.selectedColor
                     }
                     pushUndoDiff(PixelStrokeDiff(indices, before, after))
                     notifyCanvasChanged(GridPoint(x, y))
@@ -254,13 +465,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val h = state.canvasHeight
         val cx = x.coerceIn(0, w - 1)
         val cy = y.coerceIn(0, h - 1)
+        val buf = activeBuffer
 
         when (state.selectedTool) {
             PixelTool.PAN, PixelTool.FILL -> return
             PixelTool.EYEDROPPER -> {
-                val picked = _pixels[cy * w + cx]
+                val picked = buf.pixels[cy * w + cx]
                 if ((picked ushr 24) != 0) {
-                    _uiState.update { it.copy(selectedColor = (0xFF shl 24) or (picked and 0xFFFFFF), lastPointerCoord = GridPoint(cx, cy)) }
+                    _uiState.update {
+                        it.copy(
+                            selectedColor = (0xFF shl 24) or (picked and 0xFFFFFF),
+                            lastPointerCoord = GridPoint(cx, cy)
+                        )
+                    }
                 }
             }
             PixelTool.LINE, PixelTool.RECT -> {
@@ -298,6 +515,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onStrokeEnd() {
         val state = _uiState.value
+        val buf = activeBuffer
         when (state.selectedTool) {
             PixelTool.LINE, PixelTool.RECT -> {
                 val pts = state.previewPoints
@@ -307,12 +525,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val target = HashMap<Int, Int>()
                     for (pt in pts) {
                         val idx = pt.y * w + pt.x
-                        if (idx in _pixels.indices) {
-                            val before = _pixels[idx]
+                        if (idx in buf.pixels.indices) {
+                            val before = buf.pixels[idx]
                             if (before != state.selectedColor) {
                                 if (!original.containsKey(idx)) original[idx] = before
                                 target[idx] = state.selectedColor
-                                _pixels[idx] = state.selectedColor
+                                buf.pixels[idx] = state.selectedColor
                             }
                         }
                     }
@@ -339,9 +557,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onStrokeCancel() {
         val state = _uiState.value
+        val buf = activeBuffer
         if (strokeActive) {
             for ((idx, before) in strokeOriginalColors) {
-                if (idx in _pixels.indices) _pixels[idx] = before
+                if (idx in buf.pixels.indices) buf.pixels[idx] = before
             }
             strokeOriginalColors.clear()
             strokeNewColors.clear()
@@ -363,16 +582,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         height: Int,
         mirrorMode: MirrorMode
     ) {
+        val buf = activeBuffer
         val pts = PixelEngine.mirrorPoints(x, y, width, height, mirrorMode)
         for (pt in pts) {
             val idx = pt.y * width + pt.x
-            if (idx !in _pixels.indices) continue
-            val before = _pixels[idx]
+            if (idx !in buf.pixels.indices) continue
+            val before = buf.pixels[idx]
             if (!strokeOriginalColors.containsKey(idx)) {
                 strokeOriginalColors[idx] = before
             }
             if (before != color) {
-                _pixels[idx] = color
+                buf.pixels[idx] = color
                 strokeNewColors[idx] = color
             } else if (strokeOriginalColors[idx] == color) {
                 strokeNewColors.remove(idx)
@@ -424,40 +644,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun pushUndoDiff(diff: PixelStrokeDiff) {
         if (diff.isEmpty) return
-        undoStack.addLast(diff)
-        while (undoStack.size > MAX_UNDO_STEPS) {
-            undoStack.removeFirst()
+        val buf = activeBuffer
+        buf.undoStack.addLast(diff)
+        while (buf.undoStack.size > MAX_UNDO_STEPS) {
+            buf.undoStack.removeFirst()
         }
-        redoStack.clear()
+        buf.redoStack.clear()
         updateUndoRedoFlags()
     }
 
     fun undo() {
-        val diff = undoStack.removeLastOrNull() ?: return
-        PixelEngine.applyDiff(_pixels, diff, forward = false)
-        redoStack.addLast(diff)
+        stopPlayback()
+        val buf = activeBuffer
+        val diff = buf.undoStack.removeLastOrNull() ?: return
+        PixelEngine.applyDiff(buf.pixels, diff, forward = false)
+        buf.redoStack.addLast(diff)
         updateUndoRedoFlags()
         notifyCanvasChanged(null)
         scheduleAutoSave()
     }
 
     fun redo() {
-        val diff = redoStack.removeLastOrNull() ?: return
-        PixelEngine.applyDiff(_pixels, diff, forward = true)
-        undoStack.addLast(diff)
+        stopPlayback()
+        val buf = activeBuffer
+        val diff = buf.redoStack.removeLastOrNull() ?: return
+        PixelEngine.applyDiff(buf.pixels, diff, forward = true)
+        buf.undoStack.addLast(diff)
         updateUndoRedoFlags()
         notifyCanvasChanged(null)
         scheduleAutoSave()
     }
 
     fun clearCanvas() {
+        stopPlayback()
+        val buf = activeBuffer
         val indices = ArrayList<Int>()
         val before = ArrayList<Int>()
-        for (i in _pixels.indices) {
-            if (_pixels[i] != 0) {
+        for (i in buf.pixels.indices) {
+            if (buf.pixels[i] != 0) {
                 indices.add(i)
-                before.add(_pixels[i])
-                _pixels[i] = 0
+                before.add(buf.pixels[i])
+                buf.pixels[i] = 0
             }
         }
         if (indices.isNotEmpty()) {
@@ -465,11 +692,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pushUndoDiff(PixelStrokeDiff(indices.toIntArray(), before.toIntArray(), after))
             notifyCanvasChanged(null)
             scheduleAutoSave()
-            emitMessage("Canvas cleared (tap Undo to restore)")
+            emitMessage("Frame ${activeFrameIdx + 1} cleared (tap Undo to restore)")
         }
     }
 
     fun changeCanvasSize(newWidth: Int, newHeight: Int, preserveArtwork: Boolean) {
+        stopPlayback()
         val safeW = PixelEngine.clampSize(newWidth)
         val safeH = PixelEngine.clampSize(newHeight)
         val oldW = _uiState.value.canvasWidth
@@ -477,31 +705,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (safeW == oldW && safeH == oldH && preserveArtwork) return
 
-        _pixels = if (preserveArtwork && PixelEngine.hasAnyDrawnPixels(_pixels)) {
-            PixelEngine.resizeNearestNeighbor(_pixels, oldW, oldH, safeW, safeH)
+        if (preserveArtwork) {
+            // Resize every frame consistently so sprite sheet dimensions stay aligned
+            for (buf in frameBuffers) {
+                buf.pixels = if (PixelEngine.hasAnyDrawnPixels(buf.pixels)) {
+                    PixelEngine.resizeNearestNeighbor(buf.pixels, oldW, oldH, safeW, safeH)
+                } else {
+                    IntArray(safeW * safeH)
+                }
+                buf.revision += 1
+                buf.undoStack.clear()
+                buf.redoStack.clear()
+            }
         } else {
-            IntArray(safeW * safeH)
+            frameBuffers.clear()
+            frameBuffers.add(FrameBuffer(id = nextFrameId++, pixels = IntArray(safeW * safeH)))
+            activeFrameIdx = 0
         }
 
-        undoStack.clear()
-        redoStack.clear()
-        updateUndoRedoFlags()
         _uiState.update {
             it.copy(
                 canvasWidth = safeW,
                 canvasHeight = safeH,
+                frames = buildFrameSummaries(),
+                activeFrameIndex = activeFrameIdx,
                 canvasRevision = it.canvasRevision + 1,
-                drawnPixelCount = PixelEngine.countDrawnPixels(_pixels),
+                onionSkinRevision = it.onionSkinRevision + 1,
+                hasPreviousFrameGhost = activeFrameIdx > 0,
+                drawnPixelCount = PixelEngine.countDrawnPixels(activeBuffer.pixels),
+                canUndo = false,
+                canRedo = false,
                 previewPoints = emptyList(),
                 lastPointerCoord = null,
-                viewResetToken = it.viewResetToken + 1
+                viewResetToken = it.viewResetToken + 1,
+                exportLayout = if (frameBuffers.size > 1) ExportLayout.SPRITE_SHEET else ExportLayout.SINGLE_FRAME
             )
         }
         scheduleAutoSave()
         emitMessage("Canvas set to ${safeW}×${safeH}")
     }
 
-    // --- Trace Reference Layer Controls (Strictly Separate from Drawn Pixels) ---
+    // --- Trace Reference Layer Controls (Strictly Separate from Drawn Pixels & Export) ---
 
     fun importTraceImage(uri: Uri) {
         viewModelScope.launch {
@@ -592,7 +836,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Export (ONLY Drawn Pixels) ---
+    // --- Export (ONLY Drawn Pixels — Single Frame OR Side-by-Side Sprite Sheet) ---
+
+    fun setExportLayout(layout: ExportLayout) {
+        _uiState.update { it.copy(exportLayout = layout) }
+    }
 
     fun setExportBackground(bg: ExportBackground) {
         _uiState.update { it.copy(exportBackground = bg) }
@@ -605,17 +853,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveExportToPhotos() {
         val state = _uiState.value
         if (state.isExporting) return
-        val snapshot = _pixels.copyOf()
+        val framesSnapshot = snapshotAllFrames()
+        val activeIdx = activeFrameIdx
         val w = state.canvasWidth
         val h = state.canvasHeight
+        val layout = state.exportLayout
         val bg = state.exportBackground
         val scale = state.exportScale
 
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            when (val result = storage.saveExportToGallery(snapshot, w, h, bg, scale)) {
+            when (val result = storage.saveExportToGallery(framesSnapshot, activeIdx, w, h, layout, bg, scale)) {
                 is ExportResult.SavedToGallery -> {
-                    emitMessage("Saved ${result.outputWidth}×${result.outputHeight} PNG to Pictures/PixTrace")
+                    val label = if (layout == ExportLayout.SPRITE_SHEET && framesSnapshot.size > 1) {
+                        "Saved sprite sheet (${result.outputWidth}×${result.outputHeight} px)"
+                    } else {
+                        "Saved ${result.outputWidth}×${result.outputHeight} PNG to Pictures/PixTrace"
+                    }
+                    emitMessage(label)
                 }
                 is ExportResult.ReadyToShare -> {
                     _events.tryEmit(StudioEvent.SharePng(result.uri, result.fileName))
@@ -631,15 +886,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun shareExportPng() {
         val state = _uiState.value
         if (state.isExporting) return
-        val snapshot = _pixels.copyOf()
+        val framesSnapshot = snapshotAllFrames()
+        val activeIdx = activeFrameIdx
         val w = state.canvasWidth
         val h = state.canvasHeight
+        val layout = state.exportLayout
         val bg = state.exportBackground
         val scale = state.exportScale
 
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            when (val result = storage.prepareSharePng(snapshot, w, h, bg, scale)) {
+            when (val result = storage.prepareSharePng(framesSnapshot, activeIdx, w, h, layout, bg, scale)) {
                 is ExportResult.ReadyToShare -> {
                     _events.tryEmit(StudioEvent.SharePng(result.uri, result.fileName))
                 }
@@ -655,19 +912,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun updateUndoRedoFlags() {
+        val buf = activeBuffer
         _uiState.update {
             it.copy(
-                canUndo = undoStack.isNotEmpty(),
-                canRedo = redoStack.isNotEmpty()
+                canUndo = buf.undoStack.isNotEmpty(),
+                canRedo = buf.redoStack.isNotEmpty()
             )
         }
     }
 
     private fun notifyCanvasChanged(coord: GridPoint?) {
+        val buf = activeBuffer
+        buf.revision += 1
         _uiState.update {
             it.copy(
+                frames = buildFrameSummaries(),
                 canvasRevision = it.canvasRevision + 1,
-                drawnPixelCount = PixelEngine.countDrawnPixels(_pixels),
+                drawnPixelCount = PixelEngine.countDrawnPixels(buf.pixels),
                 lastPointerCoord = coord ?: it.lastPointerCoord
             )
         }
@@ -678,7 +939,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoSaveJob = viewModelScope.launch {
             delay(350L)
             val state = _uiState.value
-            storage.saveDraft(state.canvasWidth, state.canvasHeight, _pixels.copyOf())
+            storage.saveDraft(state.canvasWidth, state.canvasHeight, activeFrameIdx, snapshotAllFrames())
         }
     }
 
@@ -688,5 +949,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val MAX_UNDO_STEPS = 60
+        private const val MAX_FRAMES = 32
     }
 }

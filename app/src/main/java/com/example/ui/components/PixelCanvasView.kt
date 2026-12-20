@@ -67,6 +67,10 @@ fun PixelCanvasView(
     canvasWidth: Int,
     canvasHeight: Int,
     canvasRevision: Long,
+    onionSkinPixels: IntArray?,
+    onionSkinRevision: Long,
+    onionSkinEnabled: Boolean,
+    onionSkinOpacity: Float,
     selectedTool: PixelTool,
     showGrid: Boolean,
     mirrorMode: MirrorMode,
@@ -105,6 +109,14 @@ fun PixelCanvasView(
             IntArray(canvasWidth * canvasHeight)
         }
         Bitmap.createBitmap(safePixels, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+            .asImageBitmap()
+    }
+
+    // Previous frame ghost (onion skin) — strictly display-only reference behind the active frame.
+    val onionSkinBitmap: ImageBitmap? = remember(canvasWidth, canvasHeight, onionSkinRevision, onionSkinPixels != null) {
+        val ghost = onionSkinPixels ?: return@remember null
+        if (ghost.size < canvasWidth * canvasHeight) return@remember null
+        Bitmap.createBitmap(ghost, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
             .asImageBitmap()
     }
 
@@ -343,6 +355,19 @@ fun PixelCanvasView(
                         )
                     }
 
+                    // 2b. Previous Frame Ghost (Onion Skin) — strictly reference, never exported
+                    if (onionSkinEnabled && onionSkinBitmap != null && onionSkinOpacity > 0f) {
+                        drawImage(
+                            image = onionSkinBitmap,
+                            srcOffset = IntOffset.Zero,
+                            srcSize = IntSize(canvasWidth, canvasHeight),
+                            dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                            dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
+                            alpha = onionSkinOpacity,
+                            filterQuality = FilterQuality.None
+                        )
+                    }
+
                     // 3. Isolated User-Drawn Pixel Layer (nearest-neighbor razor sharp)
                     drawImage(
                         image = pixelBitmap,
@@ -442,9 +467,10 @@ fun CleanExportPreview(
     width: Int,
     height: Int,
     backgroundColor: Color?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    revisionKey: Any = Unit
 ) {
-    val bitmap = remember(pixels, width, height) {
+    val bitmap = remember(width, height, revisionKey, pixels.size) {
         Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888).asImageBitmap()
     }
 
@@ -471,7 +497,7 @@ fun CleanExportPreview(
                 }
             }
 
-            val scale = min(size.width / width.toFloat(), size.height / height.toFloat()) * 0.88f
+            val scale = min(size.width / width.toFloat(), size.height / height.toFloat()) * 0.90f
             val dw = width * scale
             val dh = height * scale
             val ox = (size.width - dw) * 0.5f

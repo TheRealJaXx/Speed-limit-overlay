@@ -745,32 +745,50 @@ private fun SwatchCircle(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ExportSheetContent(
-    pixels: IntArray,
+    allFrames: List<IntArray>,
+    activeFrameIndex: Int,
     canvasWidth: Int,
     canvasHeight: Int,
+    canvasRevision: Long,
     hasTraceImage: Boolean,
+    exportLayout: com.example.model.ExportLayout,
     exportBackground: ExportBackground,
     exportScale: ExportScalePreset,
     isExporting: Boolean,
+    onSelectLayout: (com.example.model.ExportLayout) -> Unit,
     onSelectBackground: (ExportBackground) -> Unit,
     onSelectScale: (ExportScalePreset) -> Unit,
     onSaveToPhotos: () -> Unit,
     onSharePng: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val factor = when (exportScale) {
+    val isSpriteSheet = exportLayout == com.example.model.ExportLayout.SPRITE_SHEET && allFrames.size > 1
+    val rawW = if (isSpriteSheet) canvasWidth * allFrames.size else canvasWidth
+    val rawH = canvasHeight
+
+    val desiredFactor = when (exportScale) {
         ExportScalePreset.X1 -> 1
         ExportScalePreset.X4 -> 4
         ExportScalePreset.X8 -> 8
         ExportScalePreset.X16 -> 16
         ExportScalePreset.AUTO_1024 -> PixelEngine.computeExportFactor(canvasWidth, canvasHeight, null)
     }
-    val outW = canvasWidth * factor
-    val outH = canvasHeight * factor
+    val factor = desiredFactor.coerceAtMost((8192 / rawW).coerceAtLeast(1))
+    val outW = rawW * factor
+    val outH = rawH * factor
+
     val previewBg: Color? = when (exportBackground) {
         ExportBackground.TRANSPARENT -> null
         ExportBackground.WHITE -> Color.White
         ExportBackground.BLACK -> Color.Black
+    }
+
+    val previewPixels = remember(isSpriteSheet, activeFrameIndex, canvasWidth, canvasHeight, canvasRevision, allFrames.size) {
+        if (isSpriteSheet) {
+            PixelEngine.composeSpriteSheetPixels(allFrames, canvasWidth, canvasHeight, null)
+        } else {
+            allFrames.getOrElse(activeFrameIndex) { IntArray(canvasWidth * canvasHeight) }
+        }
     }
 
     Column(
@@ -787,9 +805,16 @@ fun ExportSheetContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("Export Pixel Art", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    text = "Output: ${outW} × ${outH} px PNG",
+                    text = if (isSpriteSheet) "Export Sprite Sheet" else "Export Pixel Art",
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                Text(
+                    text = if (isSpriteSheet) {
+                        "${allFrames.size} frames side-by-side • ${outW} × ${outH} px"
+                    } else {
+                        "Output: ${outW} × ${outH} px PNG"
+                    },
                     fontFamily = JetBrainsMonoFontFamily,
                     color = StudioMint,
                     style = MaterialTheme.typography.labelMedium
@@ -798,17 +823,43 @@ fun ExportSheetContent(
             TextButton(onClick = onDismiss) { Text("Done") }
         }
 
-        // Visual proof: preview renders ONLY the drawn IntArray pixels
+        // Layout switcher when project has 2+ frames
+        if (allFrames.size > 1) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Export Mode", style = MaterialTheme.typography.titleSmall)
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    com.example.model.ExportLayout.entries.forEachIndexed { index, layout ->
+                        SegmentedButton(
+                            selected = exportLayout == layout,
+                            onClick = { onSelectLayout(layout) },
+                            shape = SegmentedButtonDefaults.itemShape(index, com.example.model.ExportLayout.entries.size),
+                            modifier = Modifier.testTag("export_mode_${layout.name.lowercase()}")
+                        ) {
+                            Text(if (layout == com.example.model.ExportLayout.SPRITE_SHEET) "Sprite Sheet (${allFrames.size})" else "Frame ${activeFrameIndex + 1}")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Visual proof: preview renders ONLY the drawn IntArray pixels (horizontal row for sprite sheets)
         Box(
             modifier = Modifier.fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
             CleanExportPreview(
-                pixels = pixels,
-                width = canvasWidth,
-                height = canvasHeight,
+                pixels = previewPixels,
+                width = rawW,
+                height = rawH,
                 backgroundColor = previewBg,
-                modifier = Modifier.size(180.dp)
+                revisionKey = "${isSpriteSheet}_${activeFrameIndex}_${canvasRevision}_${allFrames.size}",
+                modifier = if (isSpriteSheet) {
+                    Modifier
+                        .fillMaxWidth()
+                        .height(128.dp)
+                } else {
+                    Modifier.size(180.dp)
+                }
             )
         }
 
@@ -826,10 +877,15 @@ fun ExportSheetContent(
             ) {
                 Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = StudioMint, modifier = Modifier.size(18.dp))
                 Text(
-                    text = if (hasTraceImage) {
-                        "Your trace image and grid are excluded — only the pixels you drew will be exported."
-                    } else {
-                        "Clean nearest-neighbor PNG export — grid lines are excluded."
+                    text = when {
+                        isSpriteSheet && hasTraceImage ->
+                            "Exports all ${allFrames.size} frames next to each other horizontally. Trace image, ghosts & grid are excluded."
+                        isSpriteSheet ->
+                            "Exports all ${allFrames.size} frames side-by-side in one PNG row. Ghosts & grid are excluded."
+                        hasTraceImage ->
+                            "Your trace image, frame ghosts, and grid are excluded — only the pixels you drew will be exported."
+                        else ->
+                            "Clean nearest-neighbor PNG export — grid lines and ghosts are excluded."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer

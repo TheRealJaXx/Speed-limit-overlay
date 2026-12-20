@@ -61,6 +61,9 @@ class MainActivity : ComponentActivity() {
                 PixelStudioScreen(
                     uiState = uiState,
                     pixels = viewModel.pixels,
+                    previousFramePixels = viewModel.previousFramePixels,
+                    framePixelsProvider = viewModel::framePixelsAt,
+                    allFramesSnapshotProvider = viewModel::snapshotAllFrames,
                     snackbarHostState = snackbarHostState,
                     onSelectTool = viewModel::selectTool,
                     onToggleFillRect = viewModel::toggleFillRectangle,
@@ -78,6 +81,13 @@ class MainActivity : ComponentActivity() {
                     onStrokeMove = viewModel::onStrokeMove,
                     onStrokeEnd = viewModel::onStrokeEnd,
                     onStrokeCancel = viewModel::onStrokeCancel,
+                    onSelectFrame = viewModel::selectFrame,
+                    onAddFrame = viewModel::addFrame,
+                    onDuplicateFrame = viewModel::duplicateCurrentFrame,
+                    onDeleteFrame = viewModel::deleteCurrentFrame,
+                    onToggleOnionSkin = viewModel::toggleOnionSkin,
+                    onTogglePlayback = viewModel::togglePlayback,
+                    onCyclePlaybackFps = viewModel::cyclePlaybackFps,
                     onLaunchPhotoPicker = {
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -90,6 +100,7 @@ class MainActivity : ComponentActivity() {
                     onTransformTrace = viewModel::transformTraceLayer,
                     onResetTraceTransform = viewModel::resetTraceTransform,
                     onRemoveTraceImage = viewModel::removeTraceImage,
+                    onSelectExportLayout = viewModel::setExportLayout,
                     onSelectExportBackground = viewModel::setExportBackground,
                     onSelectExportScale = viewModel::setExportScale,
                     onSaveToPhotos = viewModel::saveExportToPhotos,

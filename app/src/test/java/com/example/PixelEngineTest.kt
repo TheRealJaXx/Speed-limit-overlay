@@ -129,4 +129,67 @@ class PixelEngineTest {
         assertEquals(0xFF4ADE80.toInt(), parsed)
         assertEquals("#4ADE80", PixelEngine.formatHex(parsed!!))
     }
+
+    @Test
+    fun composeSpriteSheetPixels_placesFramesSideBySideHorizontally() {
+        val red = 0xFFFF0000.toInt()
+        val green = 0xFF00FF00.toInt()
+        val blue = 0xFF0000FF.toInt()
+
+        val frame0 = intArrayOf(
+            red, 0,
+            0, red
+        )
+        val frame1 = intArrayOf(
+            0, green,
+            green, 0
+        )
+        val frame2 = intArrayOf(
+            blue, blue,
+            0, 0
+        )
+
+        val sheetWidth = 6 // 3 frames * 2px wide
+        val sheet = PixelEngine.composeSpriteSheetPixels(
+            frames = listOf(frame0, frame1, frame2),
+            frameWidth = 2,
+            frameHeight = 2,
+            backgroundArgb = null
+        )
+
+        assertEquals(sheetWidth * 2, sheet.size)
+
+        // Row 0: [red, 0,  0, green,  blue, blue]
+        assertEquals(red, sheet[0])
+        assertEquals(0, sheet[1])
+        assertEquals(0, sheet[2])
+        assertEquals(green, sheet[3])
+        assertEquals(blue, sheet[4])
+        assertEquals(blue, sheet[5])
+
+        // Row 1: [0, red,  green, 0,  0, 0]
+        assertEquals(0, sheet[6])
+        assertEquals(red, sheet[7])
+        assertEquals(green, sheet[8])
+        assertEquals(0, sheet[9])
+        assertEquals(0, sheet[10])
+        assertEquals(0, sheet[11])
+    }
+
+    @Test
+    fun composeSpriteSheetPixels_blendsSolidBackgroundWhenProvided() {
+        val red = 0xFFFF0000.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        val frames = listOf(
+            intArrayOf(red, 0),
+            intArrayOf(0, red)
+        )
+        val sheet = PixelEngine.composeSpriteSheetPixels(
+            frames = frames,
+            frameWidth = 2,
+            frameHeight = 1,
+            backgroundArgb = white
+        )
+        assertEquals(listOf(red, white, white, red), sheet.toList())
+    }
 }
