@@ -1,0 +1,938 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Colorize
+import androidx.compose.material.icons.filled.CropSquare
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.FormatColorFill
+import androidx.compose.material.icons.filled.Grid4x4
+import androidx.compose.material.icons.filled.HorizontalRule
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.OpenWith
+import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Square
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.model.CanvasBackdrop
+import com.example.model.ExportBackground
+import com.example.model.ExportScalePreset
+import com.example.model.MirrorMode
+import com.example.model.PixelTool
+import com.example.model.TraceFitMode
+import com.example.ui.PixelStudioUiState
+import com.example.ui.components.CanvasSizeSheetContent
+import com.example.ui.components.ColorPickerSheetContent
+import com.example.ui.components.ExportSheetContent
+import com.example.ui.components.PixelCanvasView
+import com.example.ui.components.TraceLayerSheetContent
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.SilkscreenFontFamily
+import com.example.ui.theme.StudioAmber
+import com.example.ui.theme.StudioCardBg
+import com.example.ui.theme.StudioHairline
+import com.example.ui.theme.StudioInk
+import com.example.ui.theme.StudioMint
+import com.example.ui.theme.StudioMintDark
+import com.example.ui.theme.StudioMuted
+import com.example.ui.theme.StudioRailBg
+import com.example.ui.theme.StudioSky
+import com.example.ui.theme.StudioSkyDark
+import kotlin.math.roundToInt
+
+private enum class StudioSheet { NONE, SIZE, TRACE, COLOR, EXPORT }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PixelStudioScreen(
+    uiState: PixelStudioUiState,
+    pixels: IntArray,
+    snackbarHostState: SnackbarHostState,
+    onSelectTool: (PixelTool) -> Unit,
+    onToggleFillRect: () -> Unit,
+    onSelectColor: (Int) -> Unit,
+    onAddCustomColor: (Int) -> Unit,
+    onCycleMirrorMode: () -> Unit,
+    onToggleGrid: () -> Unit,
+    onSelectBackdrop: (CanvasBackdrop) -> Unit,
+    onRequestViewReset: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClearCanvas: () -> Unit,
+    onApplyCanvasSize: (Int, Int, Boolean) -> Unit,
+    onStrokeStart: (Int, Int) -> Unit,
+    onStrokeMove: (Int, Int) -> Unit,
+    onStrokeEnd: () -> Unit,
+    onStrokeCancel: () -> Unit,
+    onLaunchPhotoPicker: () -> Unit,
+    onToggleTraceVisibility: () -> Unit,
+    onTraceOpacityChange: (Float) -> Unit,
+    onTraceFitModeChange: (TraceFitMode) -> Unit,
+    onToggleTraceAdjustMode: (Boolean) -> Unit,
+    onTransformTrace: (Float, Float, Float) -> Unit,
+    onResetTraceTransform: () -> Unit,
+    onRemoveTraceImage: () -> Unit,
+    onSelectExportBackground: (ExportBackground) -> Unit,
+    onSelectExportScale: (ExportScalePreset) -> Unit,
+    onSaveToPhotos: () -> Unit,
+    onSharePng: () -> Unit
+) {
+    var activeSheet by remember { mutableStateOf(StudioSheet.NONE) }
+    var currentZoom by remember { mutableFloatStateOf(1f) }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            StudioTopBar(
+                canvasWidth = uiState.canvasWidth,
+                canvasHeight = uiState.canvasHeight,
+                canUndo = uiState.canUndo,
+                canRedo = uiState.canRedo,
+                hasTrace = uiState.traceLayer.hasImage,
+                traceVisible = uiState.traceLayer.visible,
+                onOpenSizeSheet = { activeSheet = StudioSheet.SIZE },
+                onUndo = onUndo,
+                onRedo = onRedo,
+                onToggleTraceVisible = onToggleTraceVisibility,
+                onOpenExportSheet = { activeSheet = StudioSheet.EXPORT }
+            )
+        }
+    ) { innerPadding ->
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            val isWide = maxWidth >= 720.dp
+
+            if (isWide) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // Side Tool Rail for tablets/landscape
+                    VerticalToolRail(
+                        uiState = uiState,
+                        onSelectTool = onSelectTool,
+                        onToggleFillRect = onToggleFillRect,
+                        onToggleGrid = onToggleGrid,
+                        onCycleMirrorMode = onCycleMirrorMode,
+                        onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                    )
+
+                    // Center Canvas Stage
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    ) {
+                        PixelCanvasView(
+                            pixels = pixels,
+                            canvasWidth = uiState.canvasWidth,
+                            canvasHeight = uiState.canvasHeight,
+                            canvasRevision = uiState.canvasRevision,
+                            selectedTool = uiState.selectedTool,
+                            showGrid = uiState.showGrid,
+                            mirrorMode = uiState.mirrorMode,
+                            backdrop = uiState.backdrop,
+                            traceBitmap = uiState.traceBitmap,
+                            traceLayer = uiState.traceLayer,
+                            previewPoints = uiState.previewPoints,
+                            previewColor = uiState.previewColor,
+                            viewResetToken = uiState.viewResetToken,
+                            onZoomChanged = { currentZoom = it },
+                            onStrokeStart = onStrokeStart,
+                            onStrokeMove = onStrokeMove,
+                            onStrokeEnd = onStrokeEnd,
+                            onStrokeCancel = onStrokeCancel,
+                            onTransformTrace = onTransformTrace
+                        )
+                        CanvasOverlayBadges(
+                            uiState = uiState,
+                            zoom = currentZoom,
+                            onFitView = onRequestViewReset,
+                            onDoneAdjustTrace = { onToggleTraceAdjustMode(false) },
+                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                        )
+                    }
+
+                    // Side Color Palette Strip
+                    VerticalPaletteSidebar(
+                        selectedColor = uiState.selectedColor,
+                        palette = uiState.palette,
+                        recentColors = uiState.recentColors,
+                        onSelectColor = onSelectColor,
+                        onOpenColorPicker = { activeSheet = StudioSheet.COLOR }
+                    )
+                }
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Full-bleed Canvas Stage
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        PixelCanvasView(
+                            pixels = pixels,
+                            canvasWidth = uiState.canvasWidth,
+                            canvasHeight = uiState.canvasHeight,
+                            canvasRevision = uiState.canvasRevision,
+                            selectedTool = uiState.selectedTool,
+                            showGrid = uiState.showGrid,
+                            mirrorMode = uiState.mirrorMode,
+                            backdrop = uiState.backdrop,
+                            traceBitmap = uiState.traceBitmap,
+                            traceLayer = uiState.traceLayer,
+                            previewPoints = uiState.previewPoints,
+                            previewColor = uiState.previewColor,
+                            viewResetToken = uiState.viewResetToken,
+                            onZoomChanged = { currentZoom = it },
+                            onStrokeStart = onStrokeStart,
+                            onStrokeMove = onStrokeMove,
+                            onStrokeEnd = onStrokeEnd,
+                            onStrokeCancel = onStrokeCancel,
+                            onTransformTrace = onTransformTrace
+                        )
+                        CanvasOverlayBadges(
+                            uiState = uiState,
+                            zoom = currentZoom,
+                            onFitView = onRequestViewReset,
+                            onDoneAdjustTrace = { onToggleTraceAdjustMode(false) },
+                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                        )
+                    }
+
+                    // Bottom Color + Tool Dock
+                    BottomStudioDock(
+                        uiState = uiState,
+                        onSelectColor = onSelectColor,
+                        onOpenColorPicker = { activeSheet = StudioSheet.COLOR },
+                        onSelectTool = onSelectTool,
+                        onToggleFillRect = onToggleFillRect,
+                        onToggleGrid = onToggleGrid,
+                        onCycleMirrorMode = onCycleMirrorMode,
+                        onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                    )
+                }
+            }
+        }
+    }
+
+    if (activeSheet != StudioSheet.NONE) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { activeSheet = StudioSheet.NONE },
+            sheetState = sheetState,
+            containerColor = StudioRailBg
+        ) {
+            when (activeSheet) {
+                StudioSheet.SIZE -> CanvasSizeSheetContent(
+                    currentWidth = uiState.canvasWidth,
+                    currentHeight = uiState.canvasHeight,
+                    hasDrawnPixels = uiState.drawnPixelCount > 0,
+                    backdrop = uiState.backdrop,
+                    onSelectBackdrop = onSelectBackdrop,
+                    onApplySize = onApplyCanvasSize,
+                    onClearCanvas = onClearCanvas,
+                    onDismiss = { activeSheet = StudioSheet.NONE }
+                )
+                StudioSheet.TRACE -> TraceLayerSheetContent(
+                    traceLayer = uiState.traceLayer,
+                    onImportImage = onLaunchPhotoPicker,
+                    onToggleVisibility = onToggleTraceVisibility,
+                    onOpacityChange = onTraceOpacityChange,
+                    onFitModeChange = onTraceFitModeChange,
+                    onToggleAdjustMode = onToggleTraceAdjustMode,
+                    onResetTransform = onResetTraceTransform,
+                    onRemoveImage = onRemoveTraceImage,
+                    onDismiss = { activeSheet = StudioSheet.NONE }
+                )
+                StudioSheet.COLOR -> ColorPickerSheetContent(
+                    selectedColor = uiState.selectedColor,
+                    palette = uiState.palette,
+                    recentColors = uiState.recentColors,
+                    onSelectColor = onSelectColor,
+                    onAddCustomColor = onAddCustomColor,
+                    onDismiss = { activeSheet = StudioSheet.NONE }
+                )
+                StudioSheet.EXPORT -> ExportSheetContent(
+                    pixels = pixels,
+                    canvasWidth = uiState.canvasWidth,
+                    canvasHeight = uiState.canvasHeight,
+                    hasTraceImage = uiState.traceLayer.hasImage,
+                    exportBackground = uiState.exportBackground,
+                    exportScale = uiState.exportScale,
+                    isExporting = uiState.isExporting,
+                    onSelectBackground = onSelectExportBackground,
+                    onSelectScale = onSelectExportScale,
+                    onSaveToPhotos = onSaveToPhotos,
+                    onSharePng = onSharePng,
+                    onDismiss = { activeSheet = StudioSheet.NONE }
+                )
+                StudioSheet.NONE -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioTopBar(
+    canvasWidth: Int,
+    canvasHeight: Int,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    hasTrace: Boolean,
+    traceVisible: Boolean,
+    onOpenSizeSheet: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onToggleTraceVisible: () -> Unit,
+    onOpenExportSheet: () -> Unit
+) {
+    Surface(
+        color = StudioRailBg,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Canvas Size Pill (tap to resize/new 2x2..128x128)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StudioCardBg,
+                    border = BorderStroke(1.dp, StudioHairline),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenSizeSheet)
+                        .testTag("canvas_size_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(StudioMint)
+                        )
+                        Text(
+                            text = "${canvasWidth}×${canvasHeight}",
+                            fontFamily = SilkscreenFontFamily,
+                            fontSize = 12.sp,
+                            color = StudioInk
+                        )
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onUndo,
+                        enabled = canUndo,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("undo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Undo,
+                            contentDescription = stringResource(R.string.cd_undo),
+                            tint = if (canUndo) StudioInk else StudioMuted.copy(alpha = 0.4f)
+                        )
+                    }
+                    IconButton(
+                        onClick = onRedo,
+                        enabled = canRedo,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("redo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Redo,
+                            contentDescription = stringResource(R.string.cd_redo),
+                            tint = if (canRedo) StudioInk else StudioMuted.copy(alpha = 0.4f)
+                        )
+                    }
+                    if (hasTrace) {
+                        IconButton(
+                            onClick = onToggleTraceVisible,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("toggle_trace_eye_button")
+                        ) {
+                            Icon(
+                                imageVector = if (traceVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                contentDescription = stringResource(R.string.cd_toggle_trace),
+                                tint = if (traceVisible) StudioSky else StudioMuted
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(2.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = StudioMint,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenExportSheet)
+                            .testTag("export_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = stringResource(R.string.cd_export),
+                                tint = Color(0xFF052E16),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Export",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color(0xFF052E16),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = StudioHairline.copy(alpha = 0.6f))
+        }
+    }
+}
+
+@Composable
+private fun CanvasOverlayBadges(
+    uiState: PixelStudioUiState,
+    zoom: Float,
+    onFitView: () -> Unit,
+    onDoneAdjustTrace: () -> Unit,
+    onOpenTraceSheet: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(10.dp)
+    ) {
+        // Top-left status chip (zoom + live pixel coordinate)
+        Surface(
+            shape = CircleShape,
+            color = StudioRailBg.copy(alpha = 0.86f),
+            border = BorderStroke(1.dp, StudioHairline),
+            modifier = Modifier.align(Alignment.TopStart)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "${(zoom * 100).roundToInt()}%",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 11.sp,
+                    color = StudioInk
+                )
+                uiState.lastPointerCoord?.let { pt ->
+                    Text(
+                        text = "${pt.x},${pt.y}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        color = StudioMuted
+                    )
+                }
+                if (uiState.mirrorMode != MirrorMode.OFF) {
+                    Text(
+                        text = uiState.mirrorMode.label,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.sp,
+                        color = StudioSky
+                    )
+                }
+            }
+        }
+
+        // Top-right quick fit button
+        IconButton(
+            onClick = onFitView,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(StudioRailBg.copy(alpha = 0.84f))
+                .border(1.dp, StudioHairline, CircleShape)
+                .testTag("fit_canvas_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.FitScreen,
+                contentDescription = stringResource(R.string.cd_fit_canvas),
+                tint = StudioInk,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        // Trace Adjust Mode Banner
+        AnimatedVisibility(
+            visible = uiState.traceLayer.adjustMode && uiState.traceLayer.hasImage,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = StudioAmber,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onDoneAdjustTrace)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.OpenWith, contentDescription = null, tint = Color(0xFF1F1600), modifier = Modifier.size(16.dp))
+                    Text(
+                        text = "Drag/Pinch Trace • Tap when Done",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFF1F1600)
+                    )
+                }
+            }
+        }
+
+        // Subtle hint chip when canvas is completely blank & no trace loaded
+        AnimatedVisibility(
+            visible = !uiState.traceLayer.hasImage && uiState.drawnPixelCount == 0,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = StudioRailBg.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, StudioHairline),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenTraceSheet)
+                    .testTag("quick_import_trace_chip")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AddPhotoAlternate,
+                        contentDescription = null,
+                        tint = StudioSky,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Tap to import an image to trace",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = StudioInk
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomStudioDock(
+    uiState: PixelStudioUiState,
+    onSelectColor: (Int) -> Unit,
+    onOpenColorPicker: () -> Unit,
+    onSelectTool: (PixelTool) -> Unit,
+    onToggleFillRect: () -> Unit,
+    onToggleGrid: () -> Unit,
+    onCycleMirrorMode: () -> Unit,
+    onOpenTraceSheet: () -> Unit
+) {
+    Surface(
+        color = StudioRailBg,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = StudioHairline.copy(alpha = 0.7f))
+
+            // Quick Color Strip
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // Active color picker button
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(StudioCardBg)
+                        .border(1.dp, StudioMint.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenColorPicker)
+                        .testTag("color_picker_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(uiState.selectedColor))
+                            .border(2.dp, Color.White.copy(alpha = 0.8f), CircleShape)
+                    )
+                }
+
+                // Quick swatches
+                val quickColors = remember(uiState.recentColors, uiState.palette) {
+                    (uiState.recentColors + uiState.palette).distinct().take(16)
+                }
+                quickColors.forEach { argb ->
+                    val isSelected = (argb and 0xFFFFFF) == (uiState.selectedColor and 0xFFFFFF) &&
+                        uiState.selectedTool != PixelTool.ERASER
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { onSelectColor(argb) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (isSelected) 30.dp else 24.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 1.dp,
+                                    color = if (isSelected) StudioMint else StudioHairline,
+                                    shape = CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isSelected) {
+                                val lum = (Color(argb).red * 0.299f + Color(argb).green * 0.587f + Color(argb).blue * 0.114f)
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = if (lum > 0.6f) Color.Black else Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = StudioHairline.copy(alpha = 0.45f))
+
+            // Primary Tool Row (48dp minimum touch targets)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ToolButton(
+                    icon = Icons.Default.Edit,
+                    label = "Draw",
+                    selected = uiState.selectedTool == PixelTool.PENCIL && !uiState.traceLayer.adjustMode,
+                    testTag = "tool_pencil",
+                    onClick = { onSelectTool(PixelTool.PENCIL) }
+                )
+                ToolButton(
+                    icon = Icons.Default.AutoFixHigh,
+                    label = "Erase",
+                    selected = uiState.selectedTool == PixelTool.ERASER && !uiState.traceLayer.adjustMode,
+                    testTag = "tool_eraser",
+                    onClick = { onSelectTool(PixelTool.ERASER) }
+                )
+                ToolButton(
+                    icon = Icons.Default.FormatColorFill,
+                    label = "Fill",
+                    selected = uiState.selectedTool == PixelTool.FILL && !uiState.traceLayer.adjustMode,
+                    testTag = "tool_fill",
+                    onClick = { onSelectTool(PixelTool.FILL) }
+                )
+                ToolButton(
+                    icon = Icons.Default.HorizontalRule,
+                    label = "Line",
+                    selected = uiState.selectedTool == PixelTool.LINE && !uiState.traceLayer.adjustMode,
+                    testTag = "tool_line",
+                    onClick = { onSelectTool(PixelTool.LINE) }
+                )
+                ToolButton(
+                    icon = if (uiState.fillRectangle) Icons.Default.Square else Icons.Default.CropSquare,
+                    label = if (uiState.fillRectangle) "Rect+" else "Rect",
+                    selected = uiState.selectedTool == PixelTool.RECT && !uiState.traceLayer.adjustMode,
+                    testTag = "tool_rect",
+                    onClick = {
+                        if (uiState.selectedTool == PixelTool.RECT) {
+                            onToggleFillRect()
+                        } else {
+                            onSelectTool(PixelTool.RECT)
+                        }
+                    }
+                )
+                ToolButton(
+                    icon = Icons.Default.Colorize,
+                    label = "Pick",
+                    selected = uiState.selectedTool == PixelTool.EYEDROPPER,
+                    testTag = "tool_eyedropper",
+                    onClick = { onSelectTool(PixelTool.EYEDROPPER) }
+                )
+                ToolButton(
+                    icon = Icons.Default.PanTool,
+                    label = "Pan",
+                    selected = uiState.selectedTool == PixelTool.PAN,
+                    testTag = "tool_pan",
+                    onClick = { onSelectTool(PixelTool.PAN) }
+                )
+                ToolButton(
+                    icon = Icons.Default.Layers,
+                    label = "Trace",
+                    selected = uiState.traceLayer.hasImage,
+                    accentColor = StudioSky,
+                    accentBg = StudioSkyDark,
+                    testTag = "tool_trace",
+                    onClick = onOpenTraceSheet
+                )
+                ToolButton(
+                    icon = Icons.Default.Grid4x4,
+                    label = "Grid",
+                    selected = uiState.showGrid,
+                    testTag = "tool_grid",
+                    onClick = onToggleGrid
+                )
+                ToolButton(
+                    icon = Icons.Default.Flip,
+                    label = uiState.mirrorMode.label,
+                    selected = uiState.mirrorMode != MirrorMode.OFF,
+                    accentColor = StudioSky,
+                    accentBg = StudioSkyDark,
+                    testTag = "tool_mirror",
+                    onClick = onCycleMirrorMode
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VerticalToolRail(
+    uiState: PixelStudioUiState,
+    onSelectTool: (PixelTool) -> Unit,
+    onToggleFillRect: () -> Unit,
+    onToggleGrid: () -> Unit,
+    onCycleMirrorMode: () -> Unit,
+    onOpenTraceSheet: () -> Unit
+) {
+    Surface(
+        color = StudioRailBg,
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(72.dp)
+            .border(width = 1.dp, color = StudioHairline.copy(alpha = 0.5f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ToolButton(Icons.Default.Edit, "Draw", uiState.selectedTool == PixelTool.PENCIL, "tool_pencil") { onSelectTool(PixelTool.PENCIL) }
+            ToolButton(Icons.Default.AutoFixHigh, "Erase", uiState.selectedTool == PixelTool.ERASER, "tool_eraser") { onSelectTool(PixelTool.ERASER) }
+            ToolButton(Icons.Default.FormatColorFill, "Fill", uiState.selectedTool == PixelTool.FILL, "tool_fill") { onSelectTool(PixelTool.FILL) }
+            ToolButton(Icons.Default.HorizontalRule, "Line", uiState.selectedTool == PixelTool.LINE, "tool_line") { onSelectTool(PixelTool.LINE) }
+            ToolButton(
+                if (uiState.fillRectangle) Icons.Default.Square else Icons.Default.CropSquare,
+                if (uiState.fillRectangle) "Rect+" else "Rect",
+                uiState.selectedTool == PixelTool.RECT,
+                "tool_rect"
+            ) {
+                if (uiState.selectedTool == PixelTool.RECT) onToggleFillRect() else onSelectTool(PixelTool.RECT)
+            }
+            ToolButton(Icons.Default.Colorize, "Pick", uiState.selectedTool == PixelTool.EYEDROPPER, "tool_eyedropper") { onSelectTool(PixelTool.EYEDROPPER) }
+            ToolButton(Icons.Default.PanTool, "Pan", uiState.selectedTool == PixelTool.PAN, "tool_pan") { onSelectTool(PixelTool.PAN) }
+            HorizontalDivider(color = StudioHairline, modifier = Modifier.padding(horizontal = 12.dp))
+            ToolButton(Icons.Default.Layers, "Trace", uiState.traceLayer.hasImage, "tool_trace", StudioSky, StudioSkyDark, onOpenTraceSheet)
+            ToolButton(Icons.Default.Grid4x4, "Grid", uiState.showGrid, "tool_grid", onClick = onToggleGrid)
+            ToolButton(Icons.Default.Flip, "Mirror", uiState.mirrorMode != MirrorMode.OFF, "tool_mirror", StudioSky, StudioSkyDark, onCycleMirrorMode)
+        }
+    }
+}
+
+@Composable
+private fun VerticalPaletteSidebar(
+    selectedColor: Int,
+    palette: List<Int>,
+    recentColors: List<Int>,
+    onSelectColor: (Int) -> Unit,
+    onOpenColorPicker: () -> Unit
+) {
+    Surface(
+        color = StudioRailBg,
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(116.dp)
+            .border(width = 1.dp, color = StudioHairline.copy(alpha = 0.5f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(selectedColor))
+                    .border(2.dp, StudioMint, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenColorPicker)
+                    .testTag("color_picker_button")
+            )
+            val all = (recentColors + palette).distinct()
+            all.chunked(2).forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    pair.forEach { argb ->
+                        val selected = (argb and 0xFFFFFF) == (selectedColor and 0xFFFFFF)
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { onSelectColor(argb) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb))
+                                    .border(if (selected) 2.5.dp else 1.dp, if (selected) StudioMint else StudioHairline, CircleShape)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolButton(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    testTag: String,
+    accentColor: Color = StudioMint,
+    accentBg: Color = StudioMintDark,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .size(width = 56.dp, height = 54.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) accentBg.copy(alpha = 0.72f) else Color.Transparent)
+            .border(
+                width = 1.dp,
+                color = if (selected) accentColor.copy(alpha = 0.7f) else Color.Transparent,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onClick)
+            .testTag(testTag),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) accentColor else StudioMuted,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) StudioInk else StudioMuted,
+            maxLines = 1
+        )
+    }
+}

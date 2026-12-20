@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_speedsign_fg_1795032827503"
+        android:drawable="@drawable/ic_pixtrace_fg_1797745309092"
         android:gravity="center" />
 </layer-list>

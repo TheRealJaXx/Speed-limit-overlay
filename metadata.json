@@ -1,6 +1,6 @@
 {
-  "name": "SpeedSign",
-  "description": "Floating speed limit overlay for Google Maps showing live street speed limits and GPS speed.",
+  "name": "PixTrace",
+  "description": "Pixel graphics drawing app with customizable 2x2 to 128x128 canvases, reference image tracing, and clean PNG export.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

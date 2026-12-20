@@ -2,31 +2,25 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Precision Automotive Night-Drive HUD Palette
-val AsphaltBlack = Color(0xFF0A0D14)
-val CockpitSurface = Color(0xFF121722)
-val CockpitSurfaceElevated = Color(0xFF1A2232)
-val CockpitBorder = Color(0xFF283347)
+// Warm Graphite Pixel Studio Palette
+val StudioCanvasBg = Color(0xFF0E1016)
+val StudioRailBg = Color(0xFF171A23)
+val StudioCardBg = Color(0xFF1E222E)
+val StudioHairline = Color(0xFF2D3244)
 
-val SignalEmerald = Color(0xFF10B981)
-val SignalEmeraldDark = Color(0xFF064E3B)
-val SignalAmber = Color(0xFFF59E0B)
-val SignalAmberDark = Color(0xFF78350F)
-val AlertCrimson = Color(0xFFEF4444)
-val AlertCrimsonDark = Color(0xFF7F1D1D)
+val StudioMint = Color(0xFF4ADE80)
+val StudioMintDark = Color(0xFF14532D)
+val StudioSky = Color(0xFF38BDF8)
+val StudioSkyDark = Color(0xFF0C4A6E)
+val StudioCoral = Color(0xFFFF6B6B)
+val StudioCoralDark = Color(0xFF7F1D1D)
+val StudioAmber = Color(0xFFFBBF24)
 
-val InstrumentWhite = Color(0xFFF8FAFC)
-val InstrumentMuted = Color(0xFF94A3B8)
+val StudioInk = Color(0xFFF4F6FB)
+val StudioMuted = Color(0xFF94A0B8)
 
-// Daylight Dashboard Palette
-val DaylightCanvas = Color(0xFFF3F6FA)
-val DaylightSurface = Color(0xFFFFFFFF)
-val DaylightSurfaceVariant = Color(0xFFE6ECF5)
-val DaylightInk = Color(0xFF0F172A)
-val DaylightMuted = Color(0xFF475569)
-val HighwayBlue = Color(0xFF0F52BA)
-
-// Authentic Sign Colors
-val SignPlateWhite = Color(0xFFFAFAFA)
-val SignInkBlack = Color(0xFF111827)
-val SignInternationalRed = Color(0xFFD92323)
+// Subtle display-only transparency checkerboards (never exported!)
+val CheckerDarkA = Color(0xFF242836)
+val CheckerDarkB = Color(0xFF1C1F2B)
+val CheckerLightA = Color(0xFFFFFFFF)
+val CheckerLightB = Color(0xFFDDE3EC)

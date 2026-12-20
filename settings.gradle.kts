@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "SpeedSign"
+rootProject.name = "PixTrace"
 
 include(":app")

@@ -1,27 +1,23 @@
 package com.example
 
-import android.Manifest
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.MainViewModel
-import com.example.ui.screens.CockpitScreen
-import com.example.ui.theme.SpeedSignTheme
+import com.example.ui.StudioEvent
+import com.example.ui.screens.PixelStudioScreen
+import com.example.ui.theme.PixTraceTheme
 
 class MainActivity : ComponentActivity() {
 
@@ -32,124 +28,74 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            SpeedSignTheme {
+            PixTraceTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                val lifecycleOwner = LocalLifecycleOwner.current
+                val snackbarHostState = remember { SnackbarHostState() }
 
-                val locationLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestMultiplePermissions()
-                ) {
-                    viewModel.refreshPermissions()
-                }
-
-                val notificationLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestPermission()
-                ) {
-                    viewModel.refreshPermissions()
-                }
-
-                val overlaySettingsLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.StartActivityForResult()
-                ) {
-                    viewModel.refreshPermissions()
-                }
-
-                DisposableEffect(lifecycleOwner) {
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            viewModel.refreshPermissions()
-                        }
-                    }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-                }
-
-                val launchLocationPermission = {
-                    locationLauncher.launch(
-                        arrayOf(
-                            Manifest.permission.ACCESS_FINE_LOCATION,
-                            Manifest.permission.ACCESS_COARSE_LOCATION
-                        )
-                    )
-                }
-
-                val launchOverlayPermission = {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                    overlaySettingsLauncher.launch(intent)
-                }
-
-                val launchNotificationPermission = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                val photoPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickVisualMedia()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.importTraceImage(uri)
                     }
                 }
 
-                CockpitScreen(
-                    uiState = uiState,
-                    onRequestLocation = launchLocationPermission,
-                    onRequestOverlay = launchOverlayPermission,
-                    onRequestNotifications = launchNotificationPermission,
-                    onToggleOverlay = {
-                        when {
-                            uiState.isOverlayActive -> viewModel.stopOverlay()
-                            !uiState.permissions.hasLocation -> launchLocationPermission()
-                            !uiState.permissions.hasOverlay -> launchOverlayPermission()
-                            else -> {
-                                if (!uiState.permissions.hasNotifications &&
-                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                                ) {
-                                    launchNotificationPermission()
+                LaunchedEffect(Unit) {
+                    viewModel.events.collect { event ->
+                        when (event) {
+                            is StudioEvent.ShowMessage -> {
+                                snackbarHostState.showSnackbar(event.text)
+                            }
+                            is StudioEvent.SharePng -> {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/png"
+                                    putExtra(Intent.EXTRA_STREAM, event.uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                viewModel.startOverlay()
+                                startActivity(Intent.createChooser(sendIntent, "Share Pixel Art"))
                             }
                         }
+                    }
+                }
+
+                PixelStudioScreen(
+                    uiState = uiState,
+                    pixels = viewModel.pixels,
+                    snackbarHostState = snackbarHostState,
+                    onSelectTool = viewModel::selectTool,
+                    onToggleFillRect = viewModel::toggleFillRectangle,
+                    onSelectColor = viewModel::selectColor,
+                    onAddCustomColor = viewModel::addCustomColorToPalette,
+                    onCycleMirrorMode = viewModel::cycleMirrorMode,
+                    onToggleGrid = viewModel::toggleGrid,
+                    onSelectBackdrop = viewModel::selectBackdrop,
+                    onRequestViewReset = viewModel::requestViewReset,
+                    onUndo = viewModel::undo,
+                    onRedo = viewModel::redo,
+                    onClearCanvas = viewModel::clearCanvas,
+                    onApplyCanvasSize = viewModel::changeCanvasSize,
+                    onStrokeStart = viewModel::onStrokeStart,
+                    onStrokeMove = viewModel::onStrokeMove,
+                    onStrokeEnd = viewModel::onStrokeEnd,
+                    onStrokeCancel = viewModel::onStrokeCancel,
+                    onLaunchPhotoPicker = {
+                        photoPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
                     },
-                    onOpenGoogleMaps = { openGoogleMaps() },
-                    onSelectUnit = viewModel::setSpeedUnit,
-                    onSelectSignStyle = viewModel::setSignStyle,
-                    onSelectOverlaySize = viewModel::setOverlaySize,
-                    onToggleShowCurrentSpeed = viewModel::setShowCurrentSpeed,
-                    onSelectAlertThreshold = viewModel::setAlertThreshold,
-                    onResetPosition = viewModel::resetOverlayPosition,
-                    onTogglePersonalCap = viewModel::setPersonalMaxSpeedEnabled,
-                    onChangePersonalCapKmh = viewModel::setPersonalMaxSpeedKmh,
-                    onToggleUseLearnedPace = viewModel::setUseLearnedPaceForEta,
-                    onResetLearnedPace = viewModel::resetLearnedPace,
-                    onStartTripEta = viewModel::startTripEta,
-                    onClearTripEta = viewModel::clearTripEta
+                    onToggleTraceVisibility = viewModel::toggleTraceVisibility,
+                    onTraceOpacityChange = viewModel::setTraceOpacity,
+                    onTraceFitModeChange = viewModel::setTraceFitMode,
+                    onToggleTraceAdjustMode = viewModel::setTraceAdjustMode,
+                    onTransformTrace = viewModel::transformTraceLayer,
+                    onResetTraceTransform = viewModel::resetTraceTransform,
+                    onRemoveTraceImage = viewModel::removeTraceImage,
+                    onSelectExportBackground = viewModel::setExportBackground,
+                    onSelectExportScale = viewModel::setExportScale,
+                    onSaveToPhotos = viewModel::saveExportToPhotos,
+                    onSharePng = viewModel::shareExportPng
                 )
             }
-        }
-    }
-
-    private fun openGoogleMaps() {
-        val mapsPackage = "com.google.android.apps.maps"
-        val launchIntent = packageManager.getLaunchIntentForPackage(mapsPackage)
-        if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(launchIntent)
-            return
-        }
-
-        val geoIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=")).apply {
-            setPackage(mapsPackage)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        if (geoIntent.resolveActivity(packageManager) != null) {
-            startActivity(geoIntent)
-            return
-        }
-
-        val webMapsIntent = Intent(
-            Intent.ACTION_VIEW,
-            Uri.parse("https://maps.google.com/")
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-        runCatching { startActivity(webMapsIntent) }.onFailure {
-            Toast.makeText(this, "Google Maps is not installed on this device.", Toast.LENGTH_SHORT).show()
         }
     }
 }
