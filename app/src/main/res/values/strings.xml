@@ -31,4 +31,6 @@
     <string name="cd_fit_canvas">Fit canvas to screen</string>
     <string name="cd_mirror">Mirror drawing mode</string>
     <string name="cd_more_actions">More canvas actions</string>
+    <string name="cd_back">Go back</string>
+    <string name="cd_adjust_trace">Adjust reference image size and placement</string>
 </resources>

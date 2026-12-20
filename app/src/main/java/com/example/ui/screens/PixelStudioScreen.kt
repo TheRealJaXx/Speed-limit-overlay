@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -13,20 +14,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddPhotoAlternate
@@ -44,16 +52,22 @@ import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Square
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -70,6 +84,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -141,8 +156,12 @@ fun PixelStudioScreen(
     onLaunchPhotoPicker: () -> Unit,
     onToggleTraceVisibility: () -> Unit,
     onTraceOpacityChange: (Float) -> Unit,
+    onTraceScaleChange: (Float) -> Unit,
+    onTraceOffsetChange: (Float, Float) -> Unit,
     onTraceFitModeChange: (TraceFitMode) -> Unit,
     onToggleTraceAdjustMode: (Boolean) -> Unit,
+    onAcceptTracePlacement: () -> Unit,
+    onCancelTracePlacement: () -> Unit,
     onTransformTrace: (Float, Float, Float) -> Unit,
     onResetTraceTransform: () -> Unit,
     onRemoveTraceImage: () -> Unit,
@@ -154,11 +173,16 @@ fun PixelStudioScreen(
 ) {
     var activeSheet by remember { mutableStateOf(StudioSheet.NONE) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
+    val isPlacingTrace = uiState.traceLayer.adjustMode && uiState.traceLayer.hasImage
+
+    BackHandler(enabled = isPlacingTrace) {
+        onCancelTracePlacement()
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             StudioTopBar(
@@ -233,28 +257,35 @@ fun PixelStudioScreen(
                                 uiState = uiState,
                                 zoom = currentZoom,
                                 onFitView = onRequestViewReset,
-                                onDoneAdjustTrace = { onToggleTraceAdjustMode(false) },
+                                onStartAdjustTrace = { onToggleTraceAdjustMode(true) },
+                                onAcceptTracePlacement = onAcceptTracePlacement,
+                                onCancelTracePlacement = onCancelTracePlacement,
+                                onTraceScaleChange = onTraceScaleChange,
+                                onTraceFitModeChange = onTraceFitModeChange,
+                                onResetTraceTransform = onResetTraceTransform,
                                 onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
                             )
                         }
 
-                        FrameStripBar(
-                            frames = uiState.frames,
-                            activeFrameIndex = uiState.activeFrameIndex,
-                            canvasWidth = uiState.canvasWidth,
-                            canvasHeight = uiState.canvasHeight,
-                            onionSkinEnabled = uiState.onionSkin.enabled,
-                            isPlaying = uiState.isPlaying,
-                            playbackFps = uiState.playbackFps,
-                            framePixelsProvider = framePixelsProvider,
-                            onSelectFrame = onSelectFrame,
-                            onAddFrame = onAddFrame,
-                            onDuplicateFrame = onDuplicateFrame,
-                            onDeleteFrame = onDeleteFrame,
-                            onToggleOnionSkin = onToggleOnionSkin,
-                            onTogglePlayback = onTogglePlayback,
-                            onCycleFps = onCyclePlaybackFps
-                        )
+                        AnimatedVisibility(visible = !isPlacingTrace) {
+                            FrameStripBar(
+                                frames = uiState.frames,
+                                activeFrameIndex = uiState.activeFrameIndex,
+                                canvasWidth = uiState.canvasWidth,
+                                canvasHeight = uiState.canvasHeight,
+                                onionSkinEnabled = uiState.onionSkin.enabled,
+                                isPlaying = uiState.isPlaying,
+                                playbackFps = uiState.playbackFps,
+                                framePixelsProvider = framePixelsProvider,
+                                onSelectFrame = onSelectFrame,
+                                onAddFrame = onAddFrame,
+                                onDuplicateFrame = onDuplicateFrame,
+                                onDeleteFrame = onDeleteFrame,
+                                onToggleOnionSkin = onToggleOnionSkin,
+                                onTogglePlayback = onTogglePlayback,
+                                onCycleFps = onCyclePlaybackFps
+                            )
+                        }
                     }
 
                     VerticalPaletteSidebar(
@@ -301,28 +332,35 @@ fun PixelStudioScreen(
                             uiState = uiState,
                             zoom = currentZoom,
                             onFitView = onRequestViewReset,
-                            onDoneAdjustTrace = { onToggleTraceAdjustMode(false) },
+                            onStartAdjustTrace = { onToggleTraceAdjustMode(true) },
+                            onAcceptTracePlacement = onAcceptTracePlacement,
+                            onCancelTracePlacement = onCancelTracePlacement,
+                            onTraceScaleChange = onTraceScaleChange,
+                            onTraceFitModeChange = onTraceFitModeChange,
+                            onResetTraceTransform = onResetTraceTransform,
                             onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
                         )
                     }
 
-                    FrameStripBar(
-                        frames = uiState.frames,
-                        activeFrameIndex = uiState.activeFrameIndex,
-                        canvasWidth = uiState.canvasWidth,
-                        canvasHeight = uiState.canvasHeight,
-                        onionSkinEnabled = uiState.onionSkin.enabled,
-                        isPlaying = uiState.isPlaying,
-                        playbackFps = uiState.playbackFps,
-                        framePixelsProvider = framePixelsProvider,
-                        onSelectFrame = onSelectFrame,
-                        onAddFrame = onAddFrame,
-                        onDuplicateFrame = onDuplicateFrame,
-                        onDeleteFrame = onDeleteFrame,
-                        onToggleOnionSkin = onToggleOnionSkin,
-                        onTogglePlayback = onTogglePlayback,
-                        onCycleFps = onCyclePlaybackFps
-                    )
+                    AnimatedVisibility(visible = !isPlacingTrace) {
+                        FrameStripBar(
+                            frames = uiState.frames,
+                            activeFrameIndex = uiState.activeFrameIndex,
+                            canvasWidth = uiState.canvasWidth,
+                            canvasHeight = uiState.canvasHeight,
+                            onionSkinEnabled = uiState.onionSkin.enabled,
+                            isPlaying = uiState.isPlaying,
+                            playbackFps = uiState.playbackFps,
+                            framePixelsProvider = framePixelsProvider,
+                            onSelectFrame = onSelectFrame,
+                            onAddFrame = onAddFrame,
+                            onDuplicateFrame = onDuplicateFrame,
+                            onDeleteFrame = onDeleteFrame,
+                            onToggleOnionSkin = onToggleOnionSkin,
+                            onTogglePlayback = onTogglePlayback,
+                            onCycleFps = onCyclePlaybackFps
+                        )
+                    }
 
                     BottomStudioDock(
                         uiState = uiState,
@@ -362,6 +400,8 @@ fun PixelStudioScreen(
                     onImportImage = onLaunchPhotoPicker,
                     onToggleVisibility = onToggleTraceVisibility,
                     onOpacityChange = onTraceOpacityChange,
+                    onScaleChange = onTraceScaleChange,
+                    onOffsetChange = onTraceOffsetChange,
                     onFitModeChange = onTraceFitModeChange,
                     onToggleAdjustMode = onToggleTraceAdjustMode,
                     onResetTransform = onResetTraceTransform,
@@ -423,12 +463,21 @@ private fun StudioTopBar(
         color = StudioRailBg,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(
+                    WindowInsets.statusBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+                .padding(top = 8.dp)
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
-                    .padding(horizontal = 8.dp),
+                    .height(60.dp)
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -543,7 +592,12 @@ private fun CanvasOverlayBadges(
     uiState: PixelStudioUiState,
     zoom: Float,
     onFitView: () -> Unit,
-    onDoneAdjustTrace: () -> Unit,
+    onStartAdjustTrace: () -> Unit,
+    onAcceptTracePlacement: () -> Unit,
+    onCancelTracePlacement: () -> Unit,
+    onTraceScaleChange: (Float) -> Unit,
+    onTraceFitModeChange: (TraceFitMode) -> Unit,
+    onResetTraceTransform: () -> Unit,
     onOpenTraceSheet: () -> Unit
 ) {
     Box(
@@ -595,48 +649,61 @@ private fun CanvasOverlayBadges(
             }
         }
 
-        IconButton(
-            onClick = onFitView,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(48.dp)
-                .clip(CircleShape)
-                .background(StudioRailBg.copy(alpha = 0.84f))
-                .border(1.dp, StudioHairline, CircleShape)
-                .testTag("fit_canvas_button")
+        Row(
+            modifier = Modifier.align(Alignment.TopEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.FitScreen,
-                contentDescription = stringResource(R.string.cd_fit_canvas),
-                tint = StudioInk,
-                modifier = Modifier.size(20.dp)
-            )
+            if (uiState.traceLayer.hasImage && !uiState.traceLayer.adjustMode) {
+                IconButton(
+                    onClick = onStartAdjustTrace,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(StudioRailBg.copy(alpha = 0.88f))
+                        .border(1.dp, StudioSky.copy(alpha = 0.65f), CircleShape)
+                        .testTag("reposition_trace_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenWith,
+                        contentDescription = stringResource(R.string.cd_adjust_trace),
+                        tint = StudioSky,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onFitView,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(StudioRailBg.copy(alpha = 0.84f))
+                    .border(1.dp, StudioHairline, CircleShape)
+                    .testTag("fit_canvas_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FitScreen,
+                    contentDescription = stringResource(R.string.cd_fit_canvas),
+                    tint = StudioInk,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
 
         AnimatedVisibility(
             visible = uiState.traceLayer.adjustMode && uiState.traceLayer.hasImage,
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            Surface(
-                shape = CircleShape,
-                color = StudioAmber,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(onClick = onDoneAdjustTrace)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(Icons.Default.OpenWith, contentDescription = null, tint = Color(0xFF1F1600), modifier = Modifier.size(16.dp))
-                    Text(
-                        text = "Drag/Pinch Trace • Tap when Done",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color(0xFF1F1600)
-                    )
-                }
-            }
+            TracePlacementBar(
+                scale = uiState.traceLayer.scale,
+                fitMode = uiState.traceLayer.fitMode,
+                onScaleChange = onTraceScaleChange,
+                onFitModeChange = onTraceFitModeChange,
+                onReset = onResetTraceTransform,
+                onBack = onCancelTracePlacement,
+                onAccept = onAcceptTracePlacement
+            )
         }
 
         AnimatedVisibility(
@@ -687,9 +754,7 @@ private fun BottomStudioDock(
 ) {
     Surface(
         color = StudioRailBg,
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = StudioHairline.copy(alpha = 0.7f))
@@ -937,5 +1002,166 @@ private fun ToolButton(
             color = if (selected) StudioInk else StudioMuted,
             maxLines = 1
         )
+    }
+}
+
+@Composable
+private fun TracePlacementBar(
+    scale: Float,
+    fitMode: TraceFitMode,
+    onScaleChange: (Float) -> Unit,
+    onFitModeChange: (TraceFitMode) -> Unit,
+    onReset: () -> Unit,
+    onBack: () -> Unit,
+    onAccept: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = StudioRailBg.copy(alpha = 0.96f),
+        border = BorderStroke(1.5.dp, StudioAmber.copy(alpha = 0.85f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        event.changes.forEach { if (!it.isConsumed) it.consume() }
+                    }
+                }
+            }
+            .testTag("trace_placement_bar")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenWith,
+                        contentDescription = null,
+                        tint = StudioAmber,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Position Reference Image",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = StudioInk
+                        )
+                        Text(
+                            text = "Drag or pinch image • Size ${(scale * 100).roundToInt()}%",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 11.sp,
+                            color = StudioMuted
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onReset,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("trace_placement_reset_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RestartAlt,
+                        contentDescription = "Reset reference image position and size",
+                        tint = StudioInk
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TraceFitMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = fitMode == mode,
+                        onClick = { onFitModeChange(mode) },
+                        label = {
+                            Text(
+                                text = mode.label,
+                                fontSize = 12.sp,
+                                maxLines = 1
+                            )
+                        }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Size",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StudioMuted
+                )
+                Slider(
+                    value = scale.coerceIn(0.25f, 4f),
+                    onValueChange = onScaleChange,
+                    valueRange = 0.25f..4f,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("trace_placement_scale_slider")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("trace_placement_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Back")
+                }
+                Button(
+                    onClick = onAccept,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StudioMint,
+                        contentColor = Color(0xFF052E16)
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("trace_placement_accept_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Accept", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
     }
 }

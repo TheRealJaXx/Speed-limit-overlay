@@ -39,6 +39,15 @@ data class SavedDraft(
     val frames: List<IntArray>
 )
 
+data class SavedTraceTransform(
+    val visible: Boolean,
+    val opacity: Float,
+    val fitModeOrdinal: Int,
+    val scale: Float,
+    val offsetXFraction: Float,
+    val offsetYFraction: Float
+)
+
 sealed class ExportResult {
     data class SavedToGallery(val fileName: String, val outputWidth: Int, val outputHeight: Int) : ExportResult()
     data class ReadyToShare(val uri: Uri, val fileName: String, val outputWidth: Int, val outputHeight: Int) : ExportResult()
@@ -140,9 +149,12 @@ class PixelStorageRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    suspend fun importTraceImage(uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
+    private val traceTransformFile: File
+        get() = File(context.filesDir, "trace_transform.dat")
+
+    suspend fun decodeTraceBitmap(uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
-            val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val source = ImageDecoder.createSource(context.contentResolver, uri)
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     val maxDim = max(info.size.width, info.size.height)
@@ -158,16 +170,58 @@ class PixelStorageRepository(private val context: Context) {
                 }
             } else {
                 decodeDownsampledBitmapLegacy(uri, MAX_TRACE_DIMENSION)
-            } ?: return@withContext null
+            }
+        }.getOrNull()
+    }
 
+    suspend fun saveTraceBitmap(bitmap: Bitmap) = withContext(Dispatchers.IO) {
+        runCatching {
             val tempFile = File(context.filesDir, "trace_reference.png.tmp")
             FileOutputStream(tempFile).use { stream ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 95, stream)
             }
             if (traceImageFile.exists()) traceImageFile.delete()
             tempFile.renameTo(traceImageFile)
+        }
+    }
 
-            bitmap
+    suspend fun saveTraceTransform(
+        visible: Boolean,
+        opacity: Float,
+        fitModeOrdinal: Int,
+        scale: Float,
+        offsetXFraction: Float,
+        offsetYFraction: Float
+    ) = withContext(Dispatchers.IO) {
+        runCatching {
+            val temp = File(context.filesDir, "trace_transform.dat.tmp")
+            DataOutputStream(BufferedOutputStream(FileOutputStream(temp))).use { out ->
+                out.writeBoolean(visible)
+                out.writeFloat(opacity)
+                out.writeInt(fitModeOrdinal)
+                out.writeFloat(scale)
+                out.writeFloat(offsetXFraction)
+                out.writeFloat(offsetYFraction)
+            }
+            if (traceTransformFile.exists()) traceTransformFile.delete()
+            temp.renameTo(traceTransformFile)
+        }
+    }
+
+    suspend fun loadTraceTransform(): SavedTraceTransform? = withContext(Dispatchers.IO) {
+        val file = traceTransformFile
+        if (!file.exists()) return@withContext null
+        runCatching {
+            DataInputStream(BufferedInputStream(FileInputStream(file))).use { input ->
+                SavedTraceTransform(
+                    visible = input.readBoolean(),
+                    opacity = input.readFloat().coerceIn(0f, 1f),
+                    fitModeOrdinal = input.readInt(),
+                    scale = input.readFloat().coerceIn(0.25f, 5f),
+                    offsetXFraction = input.readFloat().coerceIn(-1.5f, 1.5f),
+                    offsetYFraction = input.readFloat().coerceIn(-1.5f, 1.5f)
+                )
+            }
         }.getOrNull()
     }
 
@@ -180,6 +234,7 @@ class PixelStorageRepository(private val context: Context) {
     suspend fun deleteTraceImage() = withContext(Dispatchers.IO) {
         runCatching {
             if (traceImageFile.exists()) traceImageFile.delete()
+            if (traceTransformFile.exists()) traceTransformFile.delete()
         }
     }
 

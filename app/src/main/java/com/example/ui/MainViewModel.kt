@@ -115,6 +115,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var autoSaveJob: Job? = null
     private var playbackJob: Job? = null
 
+    private var pendingTraceBackupBitmap: Bitmap? = null
+    private var pendingTraceBackupLayer: TraceLayerState? = null
+    private var pendingTraceIsNewImport: Boolean = false
+
     private val _uiState = MutableStateFlow(PixelStudioUiState())
     val uiState: StateFlow<PixelStudioUiState> = _uiState.asStateFlow()
 
@@ -147,10 +151,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val savedTrace = storage.loadSavedTraceImage()
             if (savedTrace != null) {
+                val savedTransform = storage.loadTraceTransform()
                 _uiState.update {
+                    val fitMode = savedTransform?.let { t ->
+                        TraceFitMode.entries.getOrNull(t.fitModeOrdinal)
+                    } ?: it.traceLayer.fitMode
                     it.copy(
                         traceBitmap = savedTrace,
-                        traceLayer = it.traceLayer.copy(hasImage = true, visible = true)
+                        traceLayer = it.traceLayer.copy(
+                            hasImage = true,
+                            visible = savedTransform?.visible ?: true,
+                            opacity = savedTransform?.opacity ?: it.traceLayer.opacity,
+                            fitMode = fitMode,
+                            scale = savedTransform?.scale ?: 1f,
+                            offsetXFraction = savedTransform?.offsetXFraction ?: 0f,
+                            offsetYFraction = savedTransform?.offsetYFraction ?: 0f,
+                            adjustMode = false
+                        )
                     )
                 }
             }
@@ -322,11 +339,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTool(tool: PixelTool) {
         stopPlayback()
+        if (tool != PixelTool.PAN && _uiState.value.traceLayer.adjustMode) {
+            acceptTracePlacement()
+        }
         _uiState.update {
             it.copy(
                 selectedTool = tool,
-                previewPoints = emptyList(),
-                traceLayer = if (tool != PixelTool.PAN) it.traceLayer.copy(adjustMode = false) else it.traceLayer
+                previewPoints = emptyList()
             )
         }
     }
@@ -748,9 +767,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Trace Reference Layer Controls (Strictly Separate from Drawn Pixels & Export) ---
 
     fun importTraceImage(uri: Uri) {
+        stopPlayback()
         viewModelScope.launch {
-            val bitmap = storage.importTraceImage(uri)
+            val bitmap = storage.decodeTraceBitmap(uri)
             if (bitmap != null) {
+                val currentState = _uiState.value
+                // Save snapshot only if we aren't already mid-import replacement
+                if (!pendingTraceIsNewImport && !currentState.traceLayer.adjustMode) {
+                    pendingTraceBackupBitmap = currentState.traceBitmap
+                    pendingTraceBackupLayer = currentState.traceLayer.copy(adjustMode = false)
+                }
+                pendingTraceIsNewImport = true
+
                 _uiState.update {
                     it.copy(
                         traceBitmap = bitmap,
@@ -759,11 +787,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             visible = true,
                             scale = 1f,
                             offsetXFraction = 0f,
-                            offsetYFraction = 0f
+                            offsetYFraction = 0f,
+                            adjustMode = true
                         )
                     )
                 }
-                emitMessage("Trace image loaded behind canvas (excluded from export)")
+                emitMessage("Position & resize image, then tap Accept")
             } else {
                 emitMessage("Could not load that image. Try another photo.")
             }
@@ -775,24 +804,122 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!state.traceLayer.hasImage) return@update state
             state.copy(traceLayer = state.traceLayer.copy(visible = !state.traceLayer.visible))
         }
+        persistTraceTransformIfSettled()
     }
 
     fun setTraceOpacity(opacity: Float) {
         _uiState.update { state ->
             state.copy(traceLayer = state.traceLayer.copy(opacity = opacity.coerceIn(0f, 1f)))
         }
+        persistTraceTransformIfSettled()
     }
 
     fun setTraceFitMode(mode: TraceFitMode) {
         _uiState.update { state ->
             state.copy(traceLayer = state.traceLayer.copy(fitMode = mode))
         }
+        persistTraceTransformIfSettled()
     }
 
     fun setTraceAdjustMode(enabled: Boolean) {
-        _uiState.update { state ->
-            state.copy(traceLayer = state.traceLayer.copy(adjustMode = enabled))
+        if (enabled) {
+            beginTraceAdjust()
+        } else {
+            acceptTracePlacement()
         }
+    }
+
+    fun beginTraceAdjust() {
+        stopPlayback()
+        val state = _uiState.value
+        if (!state.traceLayer.hasImage) return
+        if (!state.traceLayer.adjustMode) {
+            pendingTraceBackupBitmap = state.traceBitmap
+            pendingTraceBackupLayer = state.traceLayer.copy(adjustMode = false)
+            pendingTraceIsNewImport = false
+        }
+        _uiState.update {
+            it.copy(
+                traceLayer = it.traceLayer.copy(visible = true, adjustMode = true),
+                previewPoints = emptyList()
+            )
+        }
+    }
+
+    fun acceptTracePlacement() {
+        val state = _uiState.value
+        if (!state.traceLayer.hasImage) return
+        val wasNewImport = pendingTraceIsNewImport
+        val acceptedBitmap = state.traceBitmap
+        val acceptedLayer = state.traceLayer.copy(adjustMode = false)
+
+        pendingTraceBackupBitmap = null
+        pendingTraceBackupLayer = null
+        pendingTraceIsNewImport = false
+
+        _uiState.update { it.copy(traceLayer = acceptedLayer) }
+
+        viewModelScope.launch {
+            if (wasNewImport && acceptedBitmap != null) {
+                storage.saveTraceBitmap(acceptedBitmap)
+            }
+            storage.saveTraceTransform(
+                visible = acceptedLayer.visible,
+                opacity = acceptedLayer.opacity,
+                fitModeOrdinal = acceptedLayer.fitMode.ordinal,
+                scale = acceptedLayer.scale,
+                offsetXFraction = acceptedLayer.offsetXFraction,
+                offsetYFraction = acceptedLayer.offsetYFraction
+            )
+        }
+        emitMessage("Reference placement saved — ready to trace")
+    }
+
+    fun cancelTracePlacement() {
+        val backupBitmap = pendingTraceBackupBitmap
+        val backupLayer = pendingTraceBackupLayer
+        val wasNewImport = pendingTraceIsNewImport
+
+        pendingTraceBackupBitmap = null
+        pendingTraceBackupLayer = null
+        pendingTraceIsNewImport = false
+
+        if (wasNewImport) {
+            _uiState.update {
+                it.copy(
+                    traceBitmap = backupBitmap,
+                    traceLayer = (backupLayer ?: TraceLayerState()).copy(adjustMode = false)
+                )
+            }
+            emitMessage(if (backupBitmap == null) "Reference image cancelled" else "Kept previous reference image")
+        } else {
+            _uiState.update { state ->
+                val restored = backupLayer ?: state.traceLayer
+                state.copy(traceLayer = restored.copy(adjustMode = false))
+            }
+            emitMessage("Reverted reference image placement")
+        }
+    }
+
+    fun setTraceScale(scale: Float) {
+        _uiState.update { state ->
+            state.copy(
+                traceLayer = state.traceLayer.copy(scale = scale.coerceIn(0.25f, 5f))
+            )
+        }
+        persistTraceTransformIfSettled()
+    }
+
+    fun setTraceOffset(offsetXFraction: Float, offsetYFraction: Float) {
+        _uiState.update { state ->
+            state.copy(
+                traceLayer = state.traceLayer.copy(
+                    offsetXFraction = offsetXFraction.coerceIn(-1.5f, 1.5f),
+                    offsetYFraction = offsetYFraction.coerceIn(-1.5f, 1.5f)
+                )
+            )
+        }
+        persistTraceTransformIfSettled()
     }
 
     fun transformTraceLayer(scaleDelta: Float, offsetXDeltaFraction: Float, offsetYDeltaFraction: Float) {
@@ -821,9 +948,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
+        persistTraceTransformIfSettled()
+    }
+
+    private fun persistTraceTransformIfSettled() {
+        val layer = _uiState.value.traceLayer
+        if (!layer.hasImage || layer.adjustMode) return
+        viewModelScope.launch {
+            storage.saveTraceTransform(
+                visible = layer.visible,
+                opacity = layer.opacity,
+                fitModeOrdinal = layer.fitMode.ordinal,
+                scale = layer.scale,
+                offsetXFraction = layer.offsetXFraction,
+                offsetYFraction = layer.offsetYFraction
+            )
+        }
     }
 
     fun removeTraceImage() {
+        pendingTraceBackupBitmap = null
+        pendingTraceBackupLayer = null
+        pendingTraceIsNewImport = false
         viewModelScope.launch {
             storage.deleteTraceImage()
             _uiState.update {

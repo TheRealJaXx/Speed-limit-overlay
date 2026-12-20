@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
@@ -380,6 +381,8 @@ fun TraceLayerSheetContent(
     onImportImage: () -> Unit,
     onToggleVisibility: () -> Unit,
     onOpacityChange: (Float) -> Unit,
+    onScaleChange: (Float) -> Unit,
+    onOffsetChange: (Float, Float) -> Unit,
     onFitModeChange: (TraceFitMode) -> Unit,
     onToggleAdjustMode: (Boolean) -> Unit,
     onResetTransform: () -> Unit,
@@ -396,10 +399,21 @@ fun TraceLayerSheetContent(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column {
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("trace_sheet_back_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.cd_back)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
                 Text("Trace Reference Layer", style = MaterialTheme.typography.headlineSmall)
                 Text(
                     text = "Lives strictly underneath your pixels",
@@ -489,6 +503,68 @@ fun TraceLayerSheetContent(
                 )
             }
 
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Size (Scale)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "${(traceLayer.scale * 100).roundToInt()}%",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = StudioMint
+                    )
+                }
+                Slider(
+                    value = traceLayer.scale.coerceIn(0.25f, 4f),
+                    onValueChange = onScaleChange,
+                    valueRange = 0.25f..4f,
+                    modifier = Modifier.testTag("trace_sheet_scale_slider")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Move X", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "${(traceLayer.offsetXFraction * 100).roundToInt()}%",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = StudioMuted
+                        )
+                    }
+                    Slider(
+                        value = traceLayer.offsetXFraction.coerceIn(-1f, 1f),
+                        onValueChange = { onOffsetChange(it, traceLayer.offsetYFraction) },
+                        valueRange = -1f..1f
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Move Y", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "${(traceLayer.offsetYFraction * 100).roundToInt()}%",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = StudioMuted
+                        )
+                    }
+                    Slider(
+                        value = traceLayer.offsetYFraction.coerceIn(-1f, 1f),
+                        onValueChange = { onOffsetChange(traceLayer.offsetXFraction, it) },
+                        valueRange = -1f..1f
+                    )
+                }
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Image Fit", style = MaterialTheme.typography.titleSmall)
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -510,8 +586,8 @@ fun TraceLayerSheetContent(
             ) {
                 FilledTonalButton(
                     onClick = {
-                        onToggleAdjustMode(!traceLayer.adjustMode)
-                        if (!traceLayer.adjustMode) onDismiss()
+                        onToggleAdjustMode(true)
+                        onDismiss()
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -520,7 +596,7 @@ fun TraceLayerSheetContent(
                 ) {
                     Icon(Icons.Default.OpenWith, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (traceLayer.adjustMode) "Stop Moving" else "Move / Zoom")
+                    Text("Move / Resize")
                 }
                 OutlinedButton(
                     onClick = onResetTransform,

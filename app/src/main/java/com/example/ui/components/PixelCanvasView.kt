@@ -287,6 +287,41 @@ fun PixelCanvasView(
                 val drawH = currentDrawH
                 val frameBorderColor = if (traceLayer.adjustMode && traceLayer.hasImage) StudioAmber else StudioHairline
 
+                // Precompute trace image bounds if available so adjust mode can show overflow + frame
+                val traceRect = if (traceLayer.hasImage && traceLayer.visible && traceImageBitmap != null && traceLayer.opacity > 0f) {
+                    val imgW = traceImageBitmap.width.toFloat().coerceAtLeast(1f)
+                    val imgH = traceImageBitmap.height.toFloat().coerceAtLeast(1f)
+                    val (fitW, fitH) = when (traceLayer.fitMode) {
+                        TraceFitMode.FIT -> {
+                            val s = min(drawW / imgW, drawH / imgH)
+                            (imgW * s) to (imgH * s)
+                        }
+                        TraceFitMode.FILL -> {
+                            val s = max(drawW / imgW, drawH / imgH)
+                            (imgW * s) to (imgH * s)
+                        }
+                        TraceFitMode.STRETCH -> drawW to drawH
+                    }
+                    val scaledW = fitW * traceLayer.scale
+                    val scaledH = fitH * traceLayer.scale
+                    val imgLeft = left + (drawW - scaledW) * 0.5f + traceLayer.offsetXFraction * drawW
+                    val imgTop = top + (drawH - scaledH) * 0.5f + traceLayer.offsetYFraction * drawH
+                    androidx.compose.ui.geometry.Rect(imgLeft, imgTop, imgLeft + scaledW, imgTop + scaledH)
+                } else {
+                    null
+                }
+
+                // While placing/resizing, faintly reveal the full reference image outside canvas edges
+                if (traceLayer.adjustMode && traceRect != null && traceImageBitmap != null) {
+                    drawImage(
+                        image = traceImageBitmap,
+                        dstOffset = IntOffset(traceRect.left.roundToInt(), traceRect.top.roundToInt()),
+                        dstSize = IntSize(traceRect.width.roundToInt().coerceAtLeast(1), traceRect.height.roundToInt().coerceAtLeast(1)),
+                        alpha = (traceLayer.opacity * 0.32f).coerceIn(0.06f, 0.32f),
+                        filterQuality = FilterQuality.Medium
+                    )
+                }
+
                 // Soft outer drop border
                 drawRect(
                     color = Color.Black.copy(alpha = 0.45f),
@@ -325,31 +360,11 @@ fun PixelCanvasView(
                     }
 
                     // 2. Trace Reference Image Layer (STRICTLY BELOW drawn pixels, never exported)
-                    if (traceLayer.hasImage && traceLayer.visible && traceImageBitmap != null && traceLayer.opacity > 0f) {
-                        val imgW = traceImageBitmap.width.toFloat().coerceAtLeast(1f)
-                        val imgH = traceImageBitmap.height.toFloat().coerceAtLeast(1f)
-
-                        val (fitW, fitH) = when (traceLayer.fitMode) {
-                            TraceFitMode.FIT -> {
-                                val s = min(drawW / imgW, drawH / imgH)
-                                (imgW * s) to (imgH * s)
-                            }
-                            TraceFitMode.FILL -> {
-                                val s = max(drawW / imgW, drawH / imgH)
-                                (imgW * s) to (imgH * s)
-                            }
-                            TraceFitMode.STRETCH -> drawW to drawH
-                        }
-
-                        val scaledW = fitW * traceLayer.scale
-                        val scaledH = fitH * traceLayer.scale
-                        val imgLeft = left + (drawW - scaledW) * 0.5f + traceLayer.offsetXFraction * drawW
-                        val imgTop = top + (drawH - scaledH) * 0.5f + traceLayer.offsetYFraction * drawH
-
+                    if (traceRect != null && traceImageBitmap != null) {
                         drawImage(
                             image = traceImageBitmap,
-                            dstOffset = IntOffset(imgLeft.roundToInt(), imgTop.roundToInt()),
-                            dstSize = IntSize(scaledW.roundToInt().coerceAtLeast(1), scaledH.roundToInt().coerceAtLeast(1)),
+                            dstOffset = IntOffset(traceRect.left.roundToInt(), traceRect.top.roundToInt()),
+                            dstSize = IntSize(traceRect.width.roundToInt().coerceAtLeast(1), traceRect.height.roundToInt().coerceAtLeast(1)),
                             alpha = traceLayer.opacity,
                             filterQuality = FilterQuality.Medium
                         )
@@ -447,6 +462,19 @@ fun PixelCanvasView(
                             )
                         }
                     }
+                }
+
+                // Dashed transform guide around the full trace image when positioning/resizing
+                if (traceLayer.adjustMode && traceRect != null) {
+                    drawRect(
+                        color = StudioAmber.copy(alpha = 0.9f),
+                        topLeft = Offset(traceRect.left, traceRect.top),
+                        size = Size(traceRect.width, traceRect.height),
+                        style = Stroke(
+                            width = 2.5f,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                        )
+                    )
                 }
 
                 // Crisp Outer Canvas Frame
