@@ -40,6 +40,7 @@ enum class ExportBackground(val label: String) {
 
 enum class ExportScalePreset(val label: String) {
     X1("1× Exact"),
+    X2("2×"),
     X4("4×"),
     X8("8×"),
     X16("16×"),
@@ -47,8 +48,9 @@ enum class ExportScalePreset(val label: String) {
 }
 
 enum class ExportLayout(val label: String) {
-    SINGLE_FRAME("Current Frame"),
-    SPRITE_SHEET("Sprite Sheet")
+    SINGLE_FRAME("Frame"),
+    SPRITE_SHEET("Sprite Sheet"),
+    ANIMATED_GIF("GIF")
 }
 
 data class FrameSummary(
@@ -303,3 +305,127 @@ data class PendingMainImageImport(
     val originalWidth: Int,
     val originalHeight: Int
 )
+
+// --- Phase 4: Bones & Non-Destructive Rigging ---
+
+enum class BoneInteractionMode(val label: String) {
+    ROTATE("Rotate"),
+    PIVOT("Move Pivot")
+}
+
+data class BonePose(
+    val boneId: String,
+    val rotationDeg: Float = 0f,
+    val offsetX: Float = 0f,
+    val offsetY: Float = 0f
+)
+
+data class BonePixelAttachment(
+    val pixels: IntArray,
+    val width: Int,
+    val height: Int,
+    val anchorX: Float,
+    val anchorY: Float,
+    val sourceLayerId: Long
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BonePixelAttachment) return false
+        return width == other.width && height == other.height &&
+            anchorX == other.anchorX && anchorY == other.anchorY &&
+            sourceLayerId == other.sourceLayerId &&
+            pixels.contentEquals(other.pixels)
+    }
+
+    override fun hashCode(): Int {
+        var result = pixels.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + anchorX.hashCode()
+        result = 31 * result + anchorY.hashCode()
+        result = 31 * result + sourceLayerId.hashCode()
+        return result
+    }
+}
+
+data class BoneDefinition(
+    val id: String,
+    val name: String,
+    val parentId: String? = null,
+    val restPivotX: Float,
+    val restPivotY: Float,
+    val length: Float = 8f,
+    val restAngleDeg: Float = -90f,
+    val attachedLayerId: Long? = null,
+    val hasPixelAttachment: Boolean = false,
+    val pixelAttachmentLayerId: Long? = null
+)
+
+data class BoneWorldTransform(
+    val boneId: String,
+    val pivotX: Float,
+    val pivotY: Float,
+    val tipX: Float,
+    val tipY: Float,
+    val worldAngleDeg: Float,
+    val deltaAngleDeg: Float
+)
+
+data class BoneRigState(
+    val bones: List<BoneDefinition> = emptyList(),
+    val selectedBoneId: String? = null,
+    val boneModeActive: Boolean = false,
+    val interactionMode: BoneInteractionMode = BoneInteractionMode.ROTATE,
+    val showBonesOverlay: Boolean = true,
+    val useRotSprite: Boolean = true,
+    val worldTransforms: Map<String, BoneWorldTransform> = emptyMap(),
+    val activeFramePoses: Map<String, BonePose> = emptyMap()
+) {
+    val selectedBone: BoneDefinition? get() = bones.firstOrNull { it.id == selectedBoneId }
+}
+
+// --- Phase 5: Built-in & Custom Animation Templates ---
+
+enum class TemplateAnimationType(val label: String) {
+    IDLE("Idle"),
+    WALK("Walk"),
+    RUN("Run"),
+    JUMP("Jump"),
+    ATTACK("Attack"),
+    FLY("Fly"),
+    SWIM("Swim"),
+    SLITHER("Slither")
+}
+
+data class TemplateBoneSpec(
+    val key: String,
+    val name: String,
+    val parentKey: String? = null,
+    val nx: Float,
+    val ny: Float,
+    val lengthFraction: Float,
+    val restAngleDeg: Float
+)
+
+data class TemplateMotionKeyframe(
+    val posesByBoneKey: Map<String, BonePose>
+)
+
+data class TemplateMotionPreset(
+    val type: TemplateAnimationType,
+    val fps: Int,
+    val keyframes: List<TemplateMotionKeyframe>,
+    val customLabel: String? = null
+)
+
+data class BoneTemplate(
+    val id: String,
+    val name: String,
+    val category: String,
+    val description: String,
+    val builtIn: Boolean = true,
+    val bones: List<TemplateBoneSpec>,
+    val animations: List<TemplateMotionPreset>
+)
+
+

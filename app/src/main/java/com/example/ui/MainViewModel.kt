@@ -5,14 +5,27 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AnimationTemplates
 import com.example.data.AnimationTiming
+import com.example.data.BoneEngine
 import com.example.data.ExportResult
 import com.example.data.LoadedProject
 import com.example.data.PaletteRepository
 import com.example.data.PixelEngine
 import com.example.data.PixelStorageRepository
 import com.example.data.ProjectRepository
+import com.example.data.TemplateRepository
+import com.example.model.BoneDefinition
+import com.example.model.BoneInteractionMode
+import com.example.model.BonePixelAttachment
+import com.example.model.BonePose
+import com.example.model.BoneRigState
+import com.example.model.BoneTemplate
 import com.example.model.CanvasBackdrop
+import com.example.model.TemplateAnimationType
+import com.example.model.TemplateBoneSpec
+import com.example.model.TemplateMotionKeyframe
+import com.example.model.TemplateMotionPreset
 import com.example.model.CanvasConstraints
 import com.example.model.CanvasResizeMode
 import com.example.model.CropAnchor
@@ -49,12 +62,24 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 sealed class StudioEvent {
     data class ShowMessage(val text: String) : StudioEvent()
-    data class SharePng(val uri: Uri, val fileName: String) : StudioEvent()
+    data class ShareExport(
+        val uri: Uri,
+        val fileName: String,
+        val mimeType: String,
+        val secondaryUri: Uri? = null,
+        val secondaryFileName: String? = null
+    ) : StudioEvent()
 }
 
 private class FrameBuffer(
@@ -125,11 +150,20 @@ data class PixelStudioUiState(
     val exportLayout: ExportLayout = ExportLayout.SINGLE_FRAME,
     val exportBackground: ExportBackground = ExportBackground.TRANSPARENT,
     val exportScale: ExportScalePreset = ExportScalePreset.AUTO_1024,
+    val exportColumns: Int = 0,
+    val exportSpacing: Int = 0,
+    val exportIncludeJson: Boolean = false,
+    val exportGifFps: Int = 6,
+    val exportGifLoop: Boolean = true,
+    val exportGifUseFrameDurations: Boolean = true,
     val isExporting: Boolean = false,
     val previewPoints: List<GridPoint> = emptyList(),
     val previewColor: Int = 0,
     val lastPointerCoord: GridPoint? = null,
-    val viewResetToken: Int = 0
+    val viewResetToken: Int = 0,
+    val boneRig: BoneRigState = BoneRigState(),
+    val customTemplates: List<BoneTemplate> = emptyList(),
+    val activeTemplateId: String? = null
 ) {
     val activeLayer: LayerMeta? get() = layers.firstOrNull { it.id == activeLayerId }
     val activeRef: ReferenceImageItem? get() = referenceImages.firstOrNull { it.id == activeRefId }
@@ -141,6 +175,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = PixelStorageRepository(application)
     private val projectRepo = ProjectRepository(application)
     private val paletteRepo = PaletteRepository(application)
+    private val templateRepo = TemplateRepository(application)
+    private var activeTemplateKeyMap: Map<String, String> = emptyMap()
 
     private var nextFrameId = 2L
     private var nextLayerId = 2L
@@ -181,17 +217,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return activeFrame.layerBuffers[layerId]
     }
 
+    private val boneAttachments = LinkedHashMap<String, BonePixelAttachment>()
+
+    // Interactive bone drag state
+    private var draggingBoneId: String? = null
+    private var draggingBonePivot: Boolean = false
+    private var dragStartAngleDeg: Float = 0f
+    private var dragStartPoseRotDeg: Float = 0f
+    private var dragStartCanvasX: Float = 0f
+    private var dragStartCanvasY: Float = 0f
+    private var dragStartPivotX: Float = 0f
+    private var dragStartPivotY: Float = 0f
+    private var dragStartPoseOffsetX: Float = 0f
+    private var dragStartPoseOffsetY: Float = 0f
+
+    private fun refreshBoneTransforms(
+        bones: List<BoneDefinition>,
+        poseJson: String,
+        selectedBoneId: String? = _uiState.value.boneRig.selectedBoneId,
+        useRotSprite: Boolean = _uiState.value.boneRig.useRotSprite
+    ): BoneRigState {
+        val poses = BoneEngine.deserializePoses(poseJson)
+        val worlds = if (bones.isEmpty()) emptyMap() else BoneEngine.solveWorldTransforms(bones, poses)
+        val safeSelected = selectedBoneId?.takeIf { sid -> bones.any { it.id == sid } } ?: bones.firstOrNull()?.id
+        return _uiState.value.boneRig.copy(
+            bones = bones,
+            selectedBoneId = safeSelected,
+            useRotSprite = useRotSprite,
+            activeFramePoses = poses,
+            worldTransforms = worlds
+        )
+    }
+
     /**
-     * Composites visible layers of a frame bottom-to-top (NEVER includes reference images).
+     * Composites visible layers of a frame bottom-to-top, applying non-destructive bone
+     * transforms from untouched original artwork (NEVER includes reference images).
      */
     fun compositeFrameBuffer(index: Int): TiledPixelBuffer {
         val state = _uiState.value
         val frame = frameBuffers.getOrNull(index)
             ?: return TiledPixelBuffer(state.canvasWidth, state.canvasHeight)
-        val visiblePairs = state.layers.filter { it.visible }.mapNotNull { layer ->
-            frame.layerBuffers[layer.id]?.let { it to layer.opacity }
+        val bones = state.boneRig.bones
+        if (bones.isEmpty()) {
+            val visiblePairs = state.layers.filter { it.visible }.mapNotNull { layer ->
+                frame.layerBuffers[layer.id]?.let { it to layer.opacity }
+            }
+            return PixelEngine.compositeLayersTiled(visiblePairs, state.canvasWidth, state.canvasHeight)
         }
-        return PixelEngine.compositeLayersTiled(visiblePairs, state.canvasWidth, state.canvasHeight)
+
+        val poses = BoneEngine.deserializePoses(frame.bonePoseJson)
+        val worlds = BoneEngine.solveWorldTransforms(bones, poses)
+        val useRot = state.boneRig.useRotSprite
+        val boneByLayer = HashMap<Long, BoneDefinition>()
+        val pixAttachByLayer = HashMap<Long, MutableList<Pair<BoneDefinition, BonePixelAttachment>>>()
+        for (b in bones) {
+            if (b.attachedLayerId != null) {
+                boneByLayer[b.attachedLayerId] = b
+            }
+            val att = boneAttachments[b.id]
+            if (att != null) {
+                pixAttachByLayer.getOrPut(att.sourceLayerId) { mutableListOf() }.add(b to att)
+            }
+        }
+
+        val out = TiledPixelBuffer(state.canvasWidth, state.canvasHeight)
+        val visibleLayers = state.layers.filter { it.visible }
+        val layerIds = visibleLayers.map { it.id }.toSet()
+
+        for (layer in visibleLayers) {
+            val buf = frame.layerBuffers[layer.id]
+            val attachedBone = boneByLayer[layer.id]
+            if (buf != null && buf.hasAnyDrawnPixels()) {
+                val world = attachedBone?.let { worlds[it.id] }
+                if (attachedBone != null && world != null) {
+                    BoneEngine.renderLayerTransformedIntoBuffer(
+                        dst = out,
+                        srcLayer = buf,
+                        restPivotX = attachedBone.restPivotX,
+                        restPivotY = attachedBone.restPivotY,
+                        worldTransform = world,
+                        opacity = layer.opacity,
+                        useRotSprite = useRot
+                    )
+                } else {
+                    blendBufferInto(out, buf, layer.opacity)
+                }
+            }
+            pixAttachByLayer[layer.id]?.forEach { (bone, att) ->
+                val world = worlds[bone.id] ?: return@forEach
+                BoneEngine.renderAttachmentIntoBuffer(
+                    dst = out,
+                    attachment = att,
+                    worldTransform = world,
+                    opacity = layer.opacity,
+                    useRotSprite = useRot
+                )
+            }
+        }
+
+        // Render any orphaned pixel attachments whose original layer was deleted/hidden only if their layer is gone
+        pixAttachByLayer.forEach { (lid, list) ->
+            if (lid !in layerIds && state.layers.none { it.id == lid }) {
+                list.forEach { (bone, att) ->
+                    val world = worlds[bone.id] ?: return@forEach
+                    BoneEngine.renderAttachmentIntoBuffer(out, att, world, 1f, useRot)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun blendBufferInto(dst: TiledPixelBuffer, src: TiledPixelBuffer, opacity: Float) {
+        val alphaFactor = opacity.coerceIn(0f, 1f)
+        if (alphaFactor <= 0f) return
+        src.forEachOccupiedTile { tx, ty, tilePixels ->
+            val baseX = tx * TiledPixelBuffer.TILE_SIZE
+            val baseY = ty * TiledPixelBuffer.TILE_SIZE
+            for (ly in 0 until TiledPixelBuffer.TILE_SIZE) {
+                val y = baseY + ly
+                if (y >= dst.height) break
+                val rowOff = ly * TiledPixelBuffer.TILE_SIZE
+                for (lx in 0 until TiledPixelBuffer.TILE_SIZE) {
+                    val x = baseX + lx
+                    if (x >= dst.width) break
+                    val raw = tilePixels[rowOff + lx]
+                    if (raw == 0) continue
+                    val a = (((raw ushr 24) and 0xFF) * alphaFactor).roundToInt().coerceIn(0, 255)
+                    if (a == 0) continue
+                    val c = (a shl 24) or (raw and 0x00FFFFFF)
+                    val under = dst.getPixel(x, y)
+                    dst.setPixel(x, y, if (under == 0) c else PixelEngine.alphaBlendOver(c, under))
+                }
+            }
+        }
     }
 
     val activePixelBuffer: TiledPixelBuffer
@@ -279,10 +437,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val allPalettes = paletteRepo.loadAllPalettes()
             val defaultPal = allPalettes.firstOrNull()
+            val customTpls = templateRepo.loadCustomTemplates()
             _uiState.update {
                 it.copy(
                     savedPalettes = allPalettes,
                     activePaletteId = defaultPal?.id ?: "builtin_default",
+                    customTemplates = customTpls,
                     palette = defaultPal?.colors ?: DefaultPalette.swatches
                 )
             }
@@ -348,6 +508,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val totalDrawn = safeLayers.sumOf { activeFrame.layerBuffers[it.id]?.countDrawnPixels() ?: 0 }
         val totalTiles = safeLayers.sumOf { activeFrame.layerBuffers[it.id]?.allocatedTileCount ?: 0 }
 
+        boneAttachments.clear()
+        boneAttachments.putAll(loaded.boneAttachments)
+        val loadedPoses = BoneEngine.deserializePoses(activeFrame.bonePoseJson)
+        val loadedWorlds = if (loaded.bones.isEmpty()) emptyMap() else BoneEngine.solveWorldTransforms(loaded.bones, loadedPoses)
+        val loadedRig = BoneRigState(
+            bones = loaded.bones,
+            selectedBoneId = loaded.bones.firstOrNull()?.id,
+            boneModeActive = false,
+            interactionMode = BoneInteractionMode.ROTATE,
+            showBonesOverlay = true,
+            useRotSprite = loaded.useRotSprite,
+            worldTransforms = loadedWorlds,
+            activeFramePoses = loadedPoses
+        )
+
         _uiState.update { state ->
             state.copy(
                 activeProject = loaded.meta,
@@ -379,7 +554,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 previewPoints = emptyList(),
                 lastPointerCoord = null,
                 viewResetToken = state.viewResetToken + 1,
-                exportLayout = if (frameBuffers.size > 1) ExportLayout.SPRITE_SHEET else ExportLayout.SINGLE_FRAME
+                exportLayout = if (frameBuffers.size > 1) ExportLayout.SPRITE_SHEET else ExportLayout.SINGLE_FRAME,
+                boneRig = loadedRig
             )
         }
     }
@@ -455,7 +631,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showGrid = state.showGrid,
             playbackFps = state.playbackFps,
             loopPlayback = state.loopPlayback,
-            referenceImages = state.referenceImages.map { it.copy(adjustMode = false) }
+            referenceImages = state.referenceImages.map { it.copy(adjustMode = false) },
+            bones = state.boneRig.bones,
+            boneAttachments = boneAttachments.toMap(),
+            useRotSprite = state.boneRig.useRotSprite
         )
         isDirty = false
         val index = projectRepo.loadIndexOrMigrate()
@@ -603,6 +782,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextActive = if (state.activeLayerId == layerId) {
             nextLayers[idx.coerceIn(0, nextLayers.lastIndex)].id
         } else state.activeLayerId
+
+        // Detach deleted layer from any bones and remap pixel attachments to a surviving layer
+        val updatedBones = state.boneRig.bones.map { b ->
+            val clearedLayer = if (b.attachedLayerId == layerId) b.copy(attachedLayerId = null) else b
+            if (clearedLayer.pixelAttachmentLayerId == layerId) {
+                val att = boneAttachments[clearedLayer.id]
+                if (att != null) boneAttachments[clearedLayer.id] = att.copy(sourceLayerId = nextActive)
+                clearedLayer.copy(pixelAttachmentLayerId = nextActive)
+            } else clearedLayer
+        }
         invalidateCaches()
         _uiState.update {
             it.copy(
@@ -611,6 +800,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 canvasRevision = it.canvasRevision + 1,
                 onionSkinRevision = it.onionSkinRevision + 1,
                 frames = buildFrameSummaries(nextLayers),
+                boneRig = refreshBoneTransforms(updatedBones, activeFrame.bonePoseJson),
                 canUndo = false,
                 canRedo = false
             )
@@ -1127,7 +1317,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         drawnPixelCount = state.layers.sumOf { activeFrame.layerBuffers[it.id]?.countDrawnPixels() ?: 0 },
                         occupiedTileCount = state.layers.sumOf { activeFrame.layerBuffers[it.id]?.allocatedTileCount ?: 0 },
                         canUndo = activeFrame.undoStack.isNotEmpty(),
-                        canRedo = activeFrame.redoStack.isNotEmpty()
+                        canRedo = activeFrame.redoStack.isNotEmpty(),
+                        boneRig = refreshBoneTransforms(state.boneRig.bones, activeFrame.bonePoseJson)
                     )
                 }
             }
@@ -1185,7 +1376,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 canUndo = activeFrame.undoStack.isNotEmpty(),
                 canRedo = activeFrame.redoStack.isNotEmpty(),
                 previewPoints = emptyList(),
-                exportLayout = if (suggestSpriteSheet && frameBuffers.size > 1) ExportLayout.SPRITE_SHEET else state.exportLayout
+                exportLayout = if (suggestSpriteSheet && frameBuffers.size > 1 && state.exportLayout == ExportLayout.SINGLE_FRAME) ExportLayout.SPRITE_SHEET else state.exportLayout,
+                boneRig = refreshBoneTransforms(state.boneRig.bones, activeFrame.bonePoseJson)
             )
         }
     }
@@ -2353,7 +2545,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Export (ONLY Visible Drawn Layers — NEVER Reference Images!) ---
 
     fun setExportLayout(layout: ExportLayout) {
-        _uiState.update { it.copy(exportLayout = layout) }
+        _uiState.update { state ->
+            state.copy(
+                exportLayout = layout,
+                exportGifFps = if (layout == ExportLayout.ANIMATED_GIF) state.playbackFps.coerceIn(1, 30) else state.exportGifFps
+            )
+        }
     }
 
     fun setExportBackground(bg: ExportBackground) {
@@ -2362,6 +2559,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setExportScale(scale: ExportScalePreset) {
         _uiState.update { it.copy(exportScale = scale) }
+    }
+
+    fun setExportColumns(columns: Int) {
+        val maxCols = frameBuffers.size.coerceAtLeast(1)
+        val clamped = if (columns <= 0) 0 else columns.coerceIn(1, maxCols)
+        _uiState.update { it.copy(exportColumns = clamped) }
+    }
+
+    fun setExportSpacing(spacing: Int) {
+        _uiState.update { it.copy(exportSpacing = spacing.coerceIn(0, 32)) }
+    }
+
+    fun setExportIncludeJson(include: Boolean) {
+        _uiState.update { it.copy(exportIncludeJson = include) }
+    }
+
+    fun setExportGifFps(fps: Int) {
+        _uiState.update { it.copy(exportGifFps = fps.coerceIn(1, 30)) }
+    }
+
+    fun setExportGifLoop(loop: Boolean) {
+        _uiState.update { it.copy(exportGifLoop = loop) }
+    }
+
+    fun setExportGifUseFrameDurations(use: Boolean) {
+        _uiState.update { it.copy(exportGifUseFrameDurations = use) }
     }
 
     fun saveExportToPhotos() {
@@ -2375,19 +2598,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val layout = state.exportLayout
         val bg = state.exportBackground
         val scale = state.exportScale
+        val columns = state.exportColumns
+        val spacing = state.exportSpacing
+        val includeJson = state.exportIncludeJson
+        val projectName = state.activeProject.name
+        val gifFps = state.exportGifFps
+        val gifLoop = state.exportGifLoop
+        val useFrameDurations = state.exportGifUseFrameDurations
+        val fallbackMs = (1000f / gifFps.coerceIn(1, 30)).roundToInt().coerceAtLeast(20)
+        val durations = frameBuffers.map { it.durationMs ?: fallbackMs }
 
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            when (val result = storage.saveExportTiledToGallery(framesSnapshot, activeIdx, w, h, layout, bg, scale)) {
+            val result = if (layout == ExportLayout.ANIMATED_GIF) {
+                storage.saveGifTiledToGallery(
+                    frames = framesSnapshot,
+                    frameWidth = w,
+                    frameHeight = h,
+                    background = bg,
+                    scalePreset = scale,
+                    fps = gifFps,
+                    loop = gifLoop,
+                    frameDurationsMs = durations,
+                    useFrameDurations = useFrameDurations,
+                    projectName = projectName
+                )
+            } else {
+                storage.saveExportTiledToGallery(
+                    frames = framesSnapshot,
+                    activeFrameIndex = activeIdx,
+                    frameWidth = w,
+                    frameHeight = h,
+                    layout = layout,
+                    background = bg,
+                    scalePreset = scale,
+                    projectName = projectName,
+                    columns = columns,
+                    spacingPx = spacing,
+                    includeJson = includeJson,
+                    frameDurationsMs = durations,
+                    fps = state.playbackFps
+                )
+            }
+            when (result) {
                 is ExportResult.SavedToGallery -> {
-                    val label = if (layout == ExportLayout.SPRITE_SHEET && framesSnapshot.size > 1) {
-                        "Saved sprite sheet (${result.outputWidth}×${result.outputHeight} px)"
-                    } else {
-                        "Saved ${result.outputWidth}×${result.outputHeight} PNG to Pictures/PixTrace"
+                    val msg = when {
+                        layout == ExportLayout.ANIMATED_GIF ->
+                            "Saved ${result.outputWidth}×${result.outputHeight} GIF to Pictures/PixTrace"
+                        result.secondaryFileName != null ->
+                            "Saved sprite sheet (${result.outputWidth}×${result.outputHeight}) + JSON to Downloads/PixTrace"
+                        layout == ExportLayout.SPRITE_SHEET && framesSnapshot.size > 1 ->
+                            "Saved sprite sheet (${result.outputWidth}×${result.outputHeight} px) to Pictures/PixTrace"
+                        else ->
+                            "Saved ${result.outputWidth}×${result.outputHeight} PNG to Pictures/PixTrace"
                     }
-                    emitMessage(label)
+                    emitMessage(msg)
                 }
-                is ExportResult.ReadyToShare -> _events.tryEmit(StudioEvent.SharePng(result.uri, result.fileName))
+                is ExportResult.ReadyToShare -> _events.tryEmit(
+                    StudioEvent.ShareExport(
+                        uri = result.uri,
+                        fileName = result.fileName,
+                        mimeType = result.mimeType,
+                        secondaryUri = result.secondaryUri,
+                        secondaryFileName = result.secondaryFileName
+                    )
+                )
                 is ExportResult.Failure -> emitMessage(result.message)
             }
             _uiState.update { it.copy(isExporting = false) }
@@ -2405,11 +2680,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val layout = state.exportLayout
         val bg = state.exportBackground
         val scale = state.exportScale
+        val columns = state.exportColumns
+        val spacing = state.exportSpacing
+        val includeJson = state.exportIncludeJson
+        val projectName = state.activeProject.name
+        val gifFps = state.exportGifFps
+        val gifLoop = state.exportGifLoop
+        val useFrameDurations = state.exportGifUseFrameDurations
+        val fallbackMs = (1000f / gifFps.coerceIn(1, 30)).roundToInt().coerceAtLeast(20)
+        val durations = frameBuffers.map { it.durationMs ?: fallbackMs }
 
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            when (val result = storage.prepareShareTiledPng(framesSnapshot, activeIdx, w, h, layout, bg, scale)) {
-                is ExportResult.ReadyToShare -> _events.tryEmit(StudioEvent.SharePng(result.uri, result.fileName))
+            val result = if (layout == ExportLayout.ANIMATED_GIF) {
+                storage.prepareShareGifTiled(
+                    frames = framesSnapshot,
+                    frameWidth = w,
+                    frameHeight = h,
+                    background = bg,
+                    scalePreset = scale,
+                    fps = gifFps,
+                    loop = gifLoop,
+                    frameDurationsMs = durations,
+                    useFrameDurations = useFrameDurations,
+                    projectName = projectName
+                )
+            } else {
+                storage.prepareShareTiledPng(
+                    frames = framesSnapshot,
+                    activeFrameIndex = activeIdx,
+                    frameWidth = w,
+                    frameHeight = h,
+                    layout = layout,
+                    background = bg,
+                    scalePreset = scale,
+                    projectName = projectName,
+                    columns = columns,
+                    spacingPx = spacing,
+                    includeJson = includeJson,
+                    frameDurationsMs = durations,
+                    fps = state.playbackFps
+                )
+            }
+            when (result) {
+                is ExportResult.ReadyToShare -> _events.tryEmit(
+                    StudioEvent.ShareExport(
+                        uri = result.uri,
+                        fileName = result.fileName,
+                        mimeType = result.mimeType,
+                        secondaryUri = result.secondaryUri,
+                        secondaryFileName = result.secondaryFileName
+                    )
+                )
                 is ExportResult.SavedToGallery -> emitMessage("Saved ${result.fileName}")
                 is ExportResult.Failure -> emitMessage(result.message)
             }
@@ -2453,6 +2775,768 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun emitMessage(text: String) {
         _events.tryEmit(StudioEvent.ShowMessage(text))
+    }
+
+    // --- Phase 4: Bones & Non-Destructive Rigging ---
+
+    fun toggleBoneMode() {
+        setBoneModeActive(!_uiState.value.boneRig.boneModeActive)
+    }
+
+    fun setBoneModeActive(active: Boolean) {
+        stopPlayback()
+        if (active) {
+            onStrokeCancel()
+            if (_uiState.value.adjustingRef != null) acceptReferencePlacement()
+            commitFloatingIfNeeded()
+        }
+        _uiState.update { state ->
+            state.copy(
+                boneRig = state.boneRig.copy(
+                    boneModeActive = active,
+                    showBonesOverlay = if (active) true else state.boneRig.showBonesOverlay
+                )
+            )
+        }
+    }
+
+    fun setBoneInteractionMode(mode: BoneInteractionMode) {
+        _uiState.update { it.copy(boneRig = it.boneRig.copy(interactionMode = mode)) }
+    }
+
+    fun toggleShowBonesOverlay() {
+        _uiState.update {
+            it.copy(boneRig = it.boneRig.copy(showBonesOverlay = !it.boneRig.showBonesOverlay))
+        }
+    }
+
+    fun toggleUseRotSprite() {
+        val next = !_uiState.value.boneRig.useRotSprite
+        invalidateCaches()
+        _uiState.update { state ->
+            state.copy(
+                canvasRevision = state.canvasRevision + 1,
+                onionSkinRevision = state.onionSkinRevision + 1,
+                boneRig = state.boneRig.copy(useRotSprite = next)
+            )
+        }
+        scheduleAutoSave()
+        emitMessage(if (next) "RotSprite crisp rotation enabled" else "Nearest-neighbor rotation enabled")
+    }
+
+    fun selectBone(boneId: String?) {
+        _uiState.update { state ->
+            state.copy(boneRig = state.boneRig.copy(selectedBoneId = boneId))
+        }
+    }
+
+    fun addBone(name: String, parentId: String?, attachActiveLayer: Boolean = false) {
+        val state = _uiState.value
+        val bones = state.boneRig.bones
+        val parent = parentId?.let { pid -> bones.firstOrNull { it.id == pid } }
+        val defaultLen = (min(state.canvasWidth, state.canvasHeight) * 0.22f).coerceIn(4f, 48f)
+        val restPivotX: Float
+        val restPivotY: Float
+        if (parent != null) {
+            val rad = parent.restAngleDeg * (PI / 180.0)
+            restPivotX = parent.restPivotX + (cos(rad) * parent.length).toFloat()
+            restPivotY = parent.restPivotY + (sin(rad) * parent.length).toFloat()
+        } else {
+            restPivotX = state.canvasWidth * 0.5f
+            restPivotY = state.canvasHeight * 0.6f
+        }
+        val cleanName = name.trim().ifEmpty { "Bone ${bones.size + 1}" }
+        val newId = "bone_${UUID.randomUUID().toString().take(8)}"
+        val attachLayer = if (attachActiveLayer) state.activeLayerId else null
+        val cleanedExisting = if (attachLayer != null) {
+            bones.map { if (it.attachedLayerId == attachLayer) it.copy(attachedLayerId = null) else it }
+        } else bones
+        val newBone = BoneDefinition(
+            id = newId,
+            name = cleanName,
+            parentId = parent?.id,
+            restPivotX = restPivotX.coerceIn(0f, state.canvasWidth.toFloat()),
+            restPivotY = restPivotY.coerceIn(0f, state.canvasHeight.toFloat()),
+            length = defaultLen,
+            restAngleDeg = parent?.restAngleDeg ?: -90f,
+            attachedLayerId = attachLayer
+        )
+        val updatedBones = cleanedExisting + newBone
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(updatedBones, activeFrame.bonePoseJson, selectedBoneId = newId).copy(
+                    showBonesOverlay = true
+                )
+            )
+        }
+        scheduleAutoSave()
+        emitMessage("Added bone \"$cleanName\"")
+    }
+
+    fun renameBone(boneId: String, newName: String) {
+        val cleaned = newName.trim()
+        if (cleaned.isEmpty()) return
+        val updated = _uiState.value.boneRig.bones.map {
+            if (it.id == boneId) it.copy(name = cleaned) else it
+        }
+        _uiState.update { it.copy(boneRig = it.boneRig.copy(bones = updated)) }
+        scheduleAutoSave()
+    }
+
+    fun setBoneParent(boneId: String, newParentId: String?) {
+        val bones = _uiState.value.boneRig.bones
+        if (newParentId != null) {
+            val forbidden = BoneEngine.descendantIds(bones, boneId)
+            if (newParentId in forbidden) {
+                emitMessage("Can't parent a bone to itself or its child")
+                return
+            }
+        }
+        val updated = bones.map {
+            if (it.id == boneId) it.copy(parentId = newParentId) else it
+        }
+        invalidateCaches()
+        _uiState.update { state ->
+            state.copy(
+                canvasRevision = state.canvasRevision + 1,
+                onionSkinRevision = state.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(updated, activeFrame.bonePoseJson)
+            )
+        }
+        scheduleAutoSave()
+    }
+
+    fun attachLayerToBone(boneId: String, layerId: Long?) {
+        val bones = _uiState.value.boneRig.bones
+        val updated = bones.map { b ->
+            when {
+                b.id == boneId -> b.copy(attachedLayerId = layerId)
+                layerId != null && b.attachedLayerId == layerId -> b.copy(attachedLayerId = null)
+                else -> b
+            }
+        }
+        invalidateCaches()
+        _uiState.update { state ->
+            state.copy(
+                canvasRevision = state.canvasRevision + 1,
+                onionSkinRevision = state.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(updated, activeFrame.bonePoseJson)
+            )
+        }
+        scheduleAutoSave()
+        if (layerId != null) {
+            val layerName = _uiState.value.layers.firstOrNull { it.id == layerId }?.name ?: "Layer"
+            emitMessage("Attached \"$layerName\" to bone")
+        } else {
+            emitMessage("Detached layer from bone")
+        }
+    }
+
+    fun attachSelectionToBone(boneId: String) {
+        val state = _uiState.value
+        val bone = state.boneRig.bones.firstOrNull { it.id == boneId } ?: return
+        val layer = state.activeLayer
+        if (layer != null && layer.locked) {
+            emitMessage("Unlock \"${layer.name}\" before cutting selection")
+            return
+        }
+        val sel = state.selection
+        if (!sel.hasSelection) {
+            emitMessage("Use the Select tool to pick pixels first")
+            return
+        }
+
+        // Extract crisp original pixels from floating selection or active layer rect
+        val srcPixels: IntArray
+        val w: Int
+        val h: Int
+        val ox: Int
+        val oy: Int
+        val floating = sel.floating
+        if (floating != null) {
+            srcPixels = floating.pixels.copyOf()
+            w = floating.width
+            h = floating.height
+            ox = floating.x
+            oy = floating.y
+        } else {
+            val rect = sel.rect ?: return
+            val buf = getActiveLayerBuffer()
+            w = rect.width
+            h = rect.height
+            ox = rect.x
+            oy = rect.y
+            srcPixels = IntArray(w * h)
+            val xs = ArrayList<Int>()
+            val ys = ArrayList<Int>()
+            val before = ArrayList<Int>()
+            val after = ArrayList<Int>()
+            for (ry in 0 until h) {
+                for (rx in 0 until w) {
+                    val px = ox + rx
+                    val py = oy + ry
+                    val c = buf.getPixel(px, py)
+                    srcPixels[ry * w + rx] = c
+                    if (c != 0) {
+                        buf.setPixel(px, py, 0)
+                        xs.add(px); ys.add(py); before.add(c); after.add(0)
+                    }
+                }
+            }
+            if (xs.isNotEmpty()) {
+                pushUndoDiff(TiledPixelDiff(xs.toIntArray(), ys.toIntArray(), before.toIntArray(), after.toIntArray(), state.activeLayerId))
+            }
+        }
+
+        if (srcPixels.none { it != 0 }) {
+            emitMessage("Selection is empty")
+            return
+        }
+
+        // If bone already had a pixel attachment, restore it back onto its layer first
+        restoreBonePixelAttachment(boneId)
+
+        val attachment = BonePixelAttachment(
+            pixels = srcPixels,
+            width = w,
+            height = h,
+            anchorX = ox - bone.restPivotX,
+            anchorY = oy - bone.restPivotY,
+            sourceLayerId = state.activeLayerId
+        )
+        boneAttachments[boneId] = attachment
+        val projectId = state.activeProject.id
+        viewModelScope.launch { projectRepo.saveBoneAttachment(projectId, boneId, attachment) }
+
+        val updatedBones = state.boneRig.bones.map {
+            if (it.id == boneId) {
+                it.copy(hasPixelAttachment = true, pixelAttachmentLayerId = state.activeLayerId)
+            } else it
+        }
+        activeFrame.revision += 1
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                selection = SelectionState(hasClipboard = clipboard != null),
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(updatedBones, activeFrame.bonePoseJson),
+                canUndo = activeFrame.undoStack.isNotEmpty(),
+                canRedo = activeFrame.redoStack.isNotEmpty()
+            )
+        }
+        scheduleAutoSave()
+        emitMessage("Attached selection to \"${bone.name}\"")
+    }
+
+    fun detachPixelsFromBone(boneId: String) {
+        val bone = _uiState.value.boneRig.bones.firstOrNull { it.id == boneId } ?: return
+        if (!boneAttachments.containsKey(boneId)) return
+        restoreBonePixelAttachment(boneId)
+        val projectId = _uiState.value.activeProject.id
+        viewModelScope.launch { projectRepo.deleteBoneAttachment(projectId, boneId) }
+
+        val updatedBones = _uiState.value.boneRig.bones.map {
+            if (it.id == boneId) it.copy(hasPixelAttachment = false, pixelAttachmentLayerId = null) else it
+        }
+        activeFrame.revision += 1
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(updatedBones, activeFrame.bonePoseJson)
+            )
+        }
+        scheduleAutoSave()
+        emitMessage("Restored pixels from \"${bone.name}\"")
+    }
+
+    private fun restoreBonePixelAttachment(boneId: String) {
+        val att = boneAttachments.remove(boneId) ?: return
+        val bone = _uiState.value.boneRig.bones.firstOrNull { it.id == boneId } ?: return
+        val targetLayerId = att.sourceLayerId.takeIf { lid -> _uiState.value.layers.any { it.id == lid } }
+            ?: _uiState.value.activeLayerId
+        val buf = activeFrame.layerBuffers.getOrPut(targetLayerId) {
+            TiledPixelBuffer(_uiState.value.canvasWidth, _uiState.value.canvasHeight)
+        }
+        val baseX = (bone.restPivotX + att.anchorX).roundToInt()
+        val baseY = (bone.restPivotY + att.anchorY).roundToInt()
+        for (ry in 0 until att.height) {
+            val dy = baseY + ry
+            if (dy !in 0 until buf.height) continue
+            for (rx in 0 until att.width) {
+                val c = att.pixels[ry * att.width + rx]
+                if (c == 0) continue
+                val dx = baseX + rx
+                if (dx !in 0 until buf.width) continue
+                val under = buf.getPixel(dx, dy)
+                buf.setPixel(dx, dy, if (under == 0) c else PixelEngine.alphaBlendOver(c, under))
+            }
+        }
+    }
+
+    fun deleteBone(boneId: String) {
+        val state = _uiState.value
+        val target = state.boneRig.bones.firstOrNull { it.id == boneId } ?: return
+        restoreBonePixelAttachment(boneId)
+        val projectId = state.activeProject.id
+        viewModelScope.launch { projectRepo.deleteBoneAttachment(projectId, boneId) }
+
+        val updatedBones = state.boneRig.bones
+            .filterNot { it.id == boneId }
+            .map { b -> if (b.parentId == boneId) b.copy(parentId = target.parentId) else b }
+
+        // Strip deleted bone from all frames' poses
+        frameBuffers.forEach { fb ->
+            val poses = BoneEngine.deserializePoses(fb.bonePoseJson).toMutableMap()
+            if (poses.remove(boneId) != null) {
+                fb.bonePoseJson = BoneEngine.serializePoses(poses)
+                fb.revision += 1
+            }
+        }
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(updatedBones, activeFrame.bonePoseJson, selectedBoneId = updatedBones.firstOrNull()?.id)
+                    .copy(boneModeActive = if (updatedBones.isEmpty()) false else st.boneRig.boneModeActive)
+            )
+        }
+        scheduleAutoSave()
+        emitMessage("Deleted bone \"${target.name}\"")
+    }
+
+    fun setBonePoseRotation(boneId: String, rotationDeg: Float) {
+        val poses = BoneEngine.deserializePoses(activeFrame.bonePoseJson).toMutableMap()
+        val prev = poses[boneId] ?: BonePose(boneId)
+        poses[boneId] = prev.copy(rotationDeg = BoneEngine.normalizeAngleDeg(rotationDeg))
+        activeFrame.bonePoseJson = BoneEngine.serializePoses(poses)
+        activeFrame.revision += 1
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(st.boneRig.bones, activeFrame.bonePoseJson, selectedBoneId = boneId)
+            )
+        }
+        scheduleAutoSave()
+    }
+
+    fun resetBonePose(boneId: String) {
+        val poses = BoneEngine.deserializePoses(activeFrame.bonePoseJson).toMutableMap()
+        poses.remove(boneId)
+        activeFrame.bonePoseJson = BoneEngine.serializePoses(poses)
+        activeFrame.revision += 1
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(st.boneRig.bones, activeFrame.bonePoseJson, selectedBoneId = boneId)
+            )
+        }
+        scheduleAutoSave()
+    }
+
+    fun resetAllBonePoses() {
+        activeFrame.bonePoseJson = ""
+        activeFrame.revision += 1
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                boneRig = refreshBoneTransforms(st.boneRig.bones, "")
+            )
+        }
+        scheduleAutoSave()
+        emitMessage("Reset pose on Frame ${activeFrameIdx + 1}")
+    }
+
+    fun beginBoneDrag(boneId: String, isPivotHandle: Boolean, canvasX: Float, canvasY: Float) {
+        val rig = _uiState.value.boneRig
+        val world = rig.worldTransforms[boneId] ?: return
+        val pose = rig.activeFramePoses[boneId] ?: BonePose(boneId)
+        draggingBoneId = boneId
+        draggingBonePivot = isPivotHandle || rig.interactionMode == BoneInteractionMode.PIVOT
+        dragStartCanvasX = canvasX
+        dragStartCanvasY = canvasY
+        dragStartPivotX = world.pivotX
+        dragStartPivotY = world.pivotY
+        dragStartPoseOffsetX = pose.offsetX
+        dragStartPoseOffsetY = pose.offsetY
+        dragStartAngleDeg = (atan2((canvasY - world.pivotY).toDouble(), (canvasX - world.pivotX).toDouble()) * (180.0 / PI)).toFloat()
+        dragStartPoseRotDeg = pose.rotationDeg
+        selectBone(boneId)
+    }
+
+    fun dragBone(canvasX: Float, canvasY: Float) {
+        val boneId = draggingBoneId ?: return
+        val state = _uiState.value
+        val bones = state.boneRig.bones
+        val bone = bones.firstOrNull { it.id == boneId } ?: return
+
+        if (draggingBonePivot) {
+            val dx = canvasX - dragStartCanvasX
+            val dy = canvasY - dragStartCanvasY
+            if (state.boneRig.interactionMode == BoneInteractionMode.PIVOT) {
+                // Adjust rest pivot in place without shifting original artwork
+                val updatedBones = bones.map { b ->
+                    if (b.id == boneId) {
+                        val newPx = (b.restPivotX + dx).coerceIn(0f, state.canvasWidth.toFloat())
+                        val newPy = (b.restPivotY + dy).coerceIn(0f, state.canvasHeight.toFloat())
+                        val actualDx = newPx - b.restPivotX
+                        val actualDy = newPy - b.restPivotY
+                        boneAttachments[boneId]?.let { att ->
+                            boneAttachments[boneId] = att.copy(
+                                anchorX = att.anchorX - actualDx,
+                                anchorY = att.anchorY - actualDy
+                            )
+                        }
+                        b.copy(restPivotX = newPx, restPivotY = newPy)
+                    } else b
+                }
+                dragStartCanvasX = canvasX
+                dragStartCanvasY = canvasY
+                invalidateCaches()
+                _uiState.update { st ->
+                    st.copy(
+                        canvasRevision = st.canvasRevision + 1,
+                        onionSkinRevision = st.onionSkinRevision + 1,
+                        boneRig = refreshBoneTransforms(updatedBones, activeFrame.bonePoseJson, selectedBoneId = boneId)
+                    )
+                }
+            } else {
+                // Translate bone pose offset (moves bone + attached art + children for this frame)
+                val poses = BoneEngine.deserializePoses(activeFrame.bonePoseJson).toMutableMap()
+                val prev = poses[boneId] ?: BonePose(boneId)
+                poses[boneId] = prev.copy(
+                    offsetX = dragStartPoseOffsetX + dx,
+                    offsetY = dragStartPoseOffsetY + dy
+                )
+                activeFrame.bonePoseJson = BoneEngine.serializePoses(poses)
+                activeFrame.revision += 1
+                invalidateCaches()
+                _uiState.update { st ->
+                    st.copy(
+                        frames = buildFrameSummaries(st.layers),
+                        canvasRevision = st.canvasRevision + 1,
+                        onionSkinRevision = st.onionSkinRevision + 1,
+                        boneRig = refreshBoneTransforms(bones, activeFrame.bonePoseJson, selectedBoneId = boneId)
+                    )
+                }
+            }
+        } else {
+            // Rotate around pivot
+            val dist = hypot((canvasX - dragStartPivotX).toDouble(), (canvasY - dragStartPivotY).toDouble())
+            if (dist < 0.25) return
+            val curAngle = (atan2((canvasY - dragStartPivotY).toDouble(), (canvasX - dragStartPivotX).toDouble()) * (180.0 / PI)).toFloat()
+            val delta = BoneEngine.shortestAngleDeltaDeg(dragStartAngleDeg, curAngle)
+            val newRot = BoneEngine.normalizeAngleDeg(dragStartPoseRotDeg + delta)
+            val poses = BoneEngine.deserializePoses(activeFrame.bonePoseJson).toMutableMap()
+            val prev = poses[boneId] ?: BonePose(boneId)
+            poses[boneId] = prev.copy(rotationDeg = newRot)
+            activeFrame.bonePoseJson = BoneEngine.serializePoses(poses)
+            activeFrame.revision += 1
+            invalidateCaches()
+            _uiState.update { st ->
+                st.copy(
+                    frames = buildFrameSummaries(st.layers),
+                    canvasRevision = st.canvasRevision + 1,
+                    onionSkinRevision = st.onionSkinRevision + 1,
+                    boneRig = refreshBoneTransforms(bones, activeFrame.bonePoseJson, selectedBoneId = boneId)
+                )
+            }
+        }
+    }
+
+    fun endBoneDrag() {
+        if (draggingBoneId != null) {
+            draggingBoneId = null
+            draggingBonePivot = false
+            scheduleAutoSave()
+        }
+    }
+
+    fun generateInBetweenFrames(fromIndex: Int, toIndex: Int, inBetweenCount: Int) {
+        val state = _uiState.value
+        val bones = state.boneRig.bones
+        if (bones.isEmpty()) {
+            emitMessage("Add bones first to generate in-between frames")
+            return
+        }
+        val count = inBetweenCount.coerceIn(1, 6)
+        if (fromIndex !in frameBuffers.indices || toIndex !in frameBuffers.indices || fromIndex == toIndex) {
+            emitMessage("Choose two different frames to tween between")
+            return
+        }
+        if (frameBuffers.size + count > MAX_FRAMES) {
+            emitMessage("Maximum $MAX_FRAMES frames reached")
+            return
+        }
+
+        val lo = min(fromIndex, toIndex)
+        val hi = max(fromIndex, toIndex)
+        val fbA = frameBuffers[lo]
+        val fbB = frameBuffers[hi]
+        val posesA = BoneEngine.deserializePoses(fbA.bonePoseJson)
+        val posesB = BoneEngine.deserializePoses(fbB.bonePoseJson)
+
+        val generated = ArrayList<FrameBuffer>(count)
+        for (step in 1..count) {
+            val t = step.toFloat() / (count + 1).toFloat()
+            val midPoses = BoneEngine.interpolatePoses(bones, posesA, posesB, t)
+            val clonedLayers = LinkedHashMap<Long, TiledPixelBuffer>(fbA.layerBuffers.size)
+            fbA.layerBuffers.forEach { (lid, buf) -> clonedLayers[lid] = buf.copy() }
+            generated.add(
+                FrameBuffer(
+                    id = nextFrameId++,
+                    layerBuffers = clonedLayers,
+                    revision = 1L,
+                    durationMs = fbA.durationMs,
+                    bonePoseJson = BoneEngine.serializePoses(midPoses)
+                )
+            )
+        }
+
+        frameBuffers.addAll(lo + 1, generated)
+        activeFrameIdx = lo + 1
+        invalidateCaches()
+        syncFrameUiState(suggestSpriteSheet = true)
+        scheduleAutoSave()
+        emitMessage("Generated $count in-between frame${if (count == 1) "" else "s"}")
+    }
+
+    // --- Phase 5: Built-in & Custom Animation Templates ---
+
+    fun applyBoneTemplate(template: BoneTemplate) {
+        stopPlayback()
+        val state = _uiState.value
+
+        // Restore any pixel cutouts safely before replacing the rig so no artwork is ever lost
+        state.boneRig.bones.forEach { b ->
+            if (boneAttachments.containsKey(b.id)) {
+                restoreBonePixelAttachment(b.id)
+                val pid = state.activeProject.id
+                viewModelScope.launch { projectRepo.deleteBoneAttachment(pid, b.id) }
+            }
+        }
+
+        // Clear old poses across frames since bone IDs are changing to the new template rig
+        frameBuffers.forEach { fb ->
+            fb.bonePoseJson = ""
+            fb.revision += 1
+        }
+
+        val (newBones, keyToId) = AnimationTemplates.instantiateTemplate(
+            template = template,
+            canvasWidth = state.canvasWidth,
+            canvasHeight = state.canvasHeight
+        )
+        activeTemplateKeyMap = keyToId
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                frames = buildFrameSummaries(st.layers),
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                activeTemplateId = template.id,
+                boneRig = refreshBoneTransforms(
+                    bones = newBones,
+                    poseJson = "",
+                    selectedBoneId = newBones.firstOrNull()?.id
+                ).copy(
+                    boneModeActive = true,
+                    interactionMode = BoneInteractionMode.PIVOT,
+                    showBonesOverlay = true
+                )
+            )
+        }
+        scheduleAutoSave()
+        emitMessage("Loaded \"${template.name}\" rig — drag joints to fit your drawing")
+    }
+
+    fun generateTemplateAnimation(
+        templateId: String,
+        animationType: TemplateAnimationType,
+        replaceExistingFrames: Boolean = true
+    ) {
+        stopPlayback()
+        val state = _uiState.value
+        val allTemplates = AnimationTemplates.builtIn + state.customTemplates
+        val template = allTemplates.firstOrNull { it.id == templateId } ?: return
+        val preset = template.animations.firstOrNull { it.type == animationType } ?: return
+
+        // If user hasn't loaded this template's bones yet, load them cleanly first
+        val needsInstantiate = state.boneRig.bones.isEmpty() || state.activeTemplateId != template.id
+        var runtimeBones = state.boneRig.bones
+        if (needsInstantiate) {
+            state.boneRig.bones.forEach { b ->
+                if (boneAttachments.containsKey(b.id)) {
+                    restoreBonePixelAttachment(b.id)
+                }
+            }
+            val (created, keyMap) = AnimationTemplates.instantiateTemplate(
+                template = template,
+                canvasWidth = state.canvasWidth,
+                canvasHeight = state.canvasHeight
+            )
+            runtimeBones = created
+            activeTemplateKeyMap = keyMap
+        }
+
+        val poseJsons = AnimationTemplates.generatePoseJsonFrames(
+            template = template,
+            preset = preset,
+            runtimeBones = runtimeBones,
+            keyToRuntimeId = activeTemplateKeyMap,
+            canvasWidth = state.canvasWidth,
+            canvasHeight = state.canvasHeight
+        )
+        if (poseJsons.isEmpty()) return
+
+        val sourceFrame = activeFrame
+        val generatedFrames = poseJsons.map { poseJson ->
+            val clonedLayers = LinkedHashMap<Long, TiledPixelBuffer>(sourceFrame.layerBuffers.size)
+            sourceFrame.layerBuffers.forEach { (lid, buf) -> clonedLayers[lid] = buf.copy() }
+            FrameBuffer(
+                id = nextFrameId++,
+                layerBuffers = clonedLayers,
+                revision = 1L,
+                durationMs = null,
+                bonePoseJson = poseJson
+            )
+        }
+
+        if (replaceExistingFrames) {
+            frameBuffers.clear()
+            frameBuffers.addAll(generatedFrames)
+            activeFrameIdx = 0
+        } else {
+            val avail = (MAX_FRAMES - frameBuffers.size).coerceAtLeast(0)
+            if (avail == 0) {
+                emitMessage("Maximum $MAX_FRAMES frames reached")
+                return
+            }
+            val toAdd = generatedFrames.take(avail)
+            frameBuffers.addAll(toAdd)
+            activeFrameIdx = frameBuffers.size - toAdd.size
+        }
+
+        invalidateCaches()
+        _uiState.update { st ->
+            st.copy(
+                activeTemplateId = template.id,
+                playbackFps = preset.fps.coerceIn(AnimationTiming.MIN_FPS, AnimationTiming.MAX_FPS),
+                frames = buildFrameSummaries(st.layers),
+                activeFrameIndex = activeFrameIdx,
+                canvasRevision = st.canvasRevision + 1,
+                onionSkinRevision = st.onionSkinRevision + 1,
+                hasPreviousFrameGhost = activeFrameIdx > 0,
+                hasNextFrameGhost = activeFrameIdx < frameBuffers.lastIndex,
+                canUndo = activeFrame.undoStack.isNotEmpty(),
+                canRedo = activeFrame.redoStack.isNotEmpty(),
+                exportLayout = if (frameBuffers.size > 1 && st.exportLayout == ExportLayout.SINGLE_FRAME) ExportLayout.SPRITE_SHEET else st.exportLayout,
+                exportGifFps = st.playbackFps.coerceIn(1, 30),
+                boneRig = refreshBoneTransforms(runtimeBones, activeFrame.bonePoseJson, selectedBoneId = runtimeBones.firstOrNull()?.id)
+                    .copy(showBonesOverlay = true)
+            )
+        }
+        scheduleAutoSave()
+        val label = preset.customLabel ?: animationType.label
+        emitMessage("Generated ${poseJsons.size} $label frames at ${preset.fps} FPS")
+    }
+
+    fun saveCurrentRigAsTemplate(name: String) {
+        val state = _uiState.value
+        val bones = state.boneRig.bones
+        if (bones.isEmpty()) {
+            emitMessage("Add bones before saving a template")
+            return
+        }
+        val cleanName = name.trim().ifEmpty { "My Template ${state.customTemplates.size + 1}" }
+        val w = state.canvasWidth.toFloat().coerceAtLeast(1f)
+        val h = state.canvasHeight.toFloat().coerceAtLeast(1f)
+        val minDim = min(w, h).coerceAtLeast(1f)
+
+        val keyById = LinkedHashMap<String, String>(bones.size)
+        bones.forEachIndexed { idx, b -> keyById[b.id] = "b$idx" }
+
+        val boneSpecs = bones.map { b ->
+            TemplateBoneSpec(
+                key = keyById.getValue(b.id),
+                name = b.name,
+                parentKey = b.parentId?.let { keyById[it] },
+                nx = (b.restPivotX / w).coerceIn(0f, 1f),
+                ny = (b.restPivotY / h).coerceIn(0f, 1f),
+                lengthFraction = (b.length / minDim).coerceIn(0.02f, 1.5f),
+                restAngleDeg = b.restAngleDeg
+            )
+        }
+
+        val keyframes = frameBuffers.map { fb ->
+            val rawPoses = BoneEngine.deserializePoses(fb.bonePoseJson)
+            val normPoses = LinkedHashMap<String, BonePose>()
+            rawPoses.forEach { (id, pose) ->
+                val key = keyById[id] ?: return@forEach
+                normPoses[key] = BonePose(
+                    boneId = key,
+                    rotationDeg = pose.rotationDeg,
+                    offsetX = pose.offsetX / minDim,
+                    offsetY = pose.offsetY / minDim
+                )
+            }
+            TemplateMotionKeyframe(normPoses)
+        }
+
+        val animPreset = TemplateMotionPreset(
+            type = TemplateAnimationType.IDLE,
+            fps = state.playbackFps,
+            keyframes = keyframes,
+            customLabel = "Saved Motion (${keyframes.size}f)"
+        )
+
+        val newTemplate = BoneTemplate(
+            id = "custom_${UUID.randomUUID().toString().take(8)}",
+            name = cleanName,
+            category = "Custom",
+            description = "${boneSpecs.size} bones • ${keyframes.size} pose frame${if (keyframes.size == 1) "" else "s"}",
+            builtIn = false,
+            bones = boneSpecs,
+            animations = listOf(animPreset)
+        )
+
+        val nextCustom = listOf(newTemplate) + state.customTemplates
+        activeTemplateKeyMap = keyById.entries.associate { (id, k) -> k to id }
+        _uiState.update { it.copy(customTemplates = nextCustom, activeTemplateId = newTemplate.id) }
+        viewModelScope.launch { templateRepo.saveCustomTemplates(nextCustom) }
+        emitMessage("Saved template \"$cleanName\"")
+    }
+
+    fun deleteCustomTemplate(templateId: String) {
+        val state = _uiState.value
+        val next = state.customTemplates.filterNot { it.id == templateId }
+        if (next.size == state.customTemplates.size) return
+        _uiState.update {
+            it.copy(
+                customTemplates = next,
+                activeTemplateId = if (it.activeTemplateId == templateId) null else it.activeTemplateId
+            )
+        }
+        viewModelScope.launch { templateRepo.saveCustomTemplates(next) }
+        emitMessage("Deleted custom template")
     }
 
     companion object {

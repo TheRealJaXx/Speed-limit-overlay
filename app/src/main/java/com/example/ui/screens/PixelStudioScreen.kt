@@ -37,7 +37,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Circle
@@ -60,6 +62,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -106,6 +109,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.model.BoneInteractionMode
+import com.example.model.BoneTemplate
 import com.example.model.CanvasBackdrop
 import com.example.model.CanvasResizeMode
 import com.example.model.CropAnchor
@@ -115,11 +120,14 @@ import com.example.model.ExportScalePreset
 import com.example.model.ImportPictureTarget
 import com.example.model.MirrorMode
 import com.example.model.PixelTool
+import com.example.model.TemplateAnimationType
 import com.example.model.TiledPixelBuffer
 import com.example.model.TraceFitMode
 import com.example.ui.PixelStudioUiState
 import com.example.ui.components.AnimationSettingsSheetContent
+import com.example.ui.components.BonesSheetContent
 import com.example.ui.components.CanvasSizeSheetContent
+import com.example.ui.components.TemplatesSheetContent
 import com.example.ui.components.ColorPickerSheetContent
 import com.example.ui.components.ExportSheetContent
 import com.example.ui.components.FrameStripBar
@@ -143,7 +151,7 @@ import com.example.ui.theme.StudioSky
 import com.example.ui.theme.StudioSkyDark
 import kotlin.math.roundToInt
 
-private enum class StudioSheet { NONE, PROJECTS, SIZE, LAYERS, TRACE, COLOR, ANIMATION, EXPORT }
+private enum class StudioSheet { NONE, PROJECTS, SIZE, LAYERS, TRACE, COLOR, ANIMATION, BONES, TEMPLATES, EXPORT }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -244,8 +252,39 @@ fun PixelStudioScreen(
     onSelectExportLayout: (ExportLayout) -> Unit,
     onSelectExportBackground: (ExportBackground) -> Unit,
     onSelectExportScale: (ExportScalePreset) -> Unit,
+    onSelectExportColumns: (Int) -> Unit = {},
+    onSelectExportSpacing: (Int) -> Unit = {},
+    onToggleExportIncludeJson: (Boolean) -> Unit = {},
+    onSetExportGifFps: (Int) -> Unit = {},
+    onToggleExportGifLoop: (Boolean) -> Unit = {},
+    onToggleExportGifUseFrameDurations: (Boolean) -> Unit = {},
     onSaveToPhotos: () -> Unit,
-    onSharePng: () -> Unit
+    onSharePng: () -> Unit,
+    // Bones (Phase 4)
+    onSetBoneModeActive: (Boolean) -> Unit = {},
+    onSetBoneInteractionMode: (BoneInteractionMode) -> Unit = {},
+    onToggleShowBonesOverlay: () -> Unit = {},
+    onToggleUseRotSprite: () -> Unit = {},
+    onSelectBone: (String?) -> Unit = {},
+    onAddBone: (String, String?, Boolean) -> Unit = { _, _, _ -> },
+    onRenameBone: (String, String) -> Unit = { _, _ -> },
+    onSetBoneParent: (String, String?) -> Unit = { _, _ -> },
+    onAttachLayerToBone: (String, Long?) -> Unit = { _, _ -> },
+    onAttachSelectionToBone: (String) -> Unit = {},
+    onDetachPixelsFromBone: (String) -> Unit = {},
+    onDeleteBone: (String) -> Unit = {},
+    onSetBoneRotation: (String, Float) -> Unit = { _, _ -> },
+    onResetBonePose: (String) -> Unit = {},
+    onResetAllBonePoses: () -> Unit = {},
+    onBeginBoneDrag: (String, Boolean, Float, Float) -> Unit = { _, _, _, _ -> },
+    onDragBone: (Float, Float) -> Unit = { _, _ -> },
+    onEndBoneDrag: () -> Unit = {},
+    onGenerateInBetweenFrames: (Int, Int, Int) -> Unit = { _, _, _ -> },
+    // Templates (Phase 5)
+    onApplyBoneTemplate: (BoneTemplate) -> Unit = {},
+    onGenerateTemplateAnimation: (String, TemplateAnimationType, Boolean) -> Unit = { _, _, _ -> },
+    onSaveCurrentRigAsTemplate: (String) -> Unit = {},
+    onDeleteCustomTemplate: (String) -> Unit = {}
 ) {
     var activeSheet by remember { mutableStateOf(StudioSheet.NONE) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
@@ -254,6 +293,9 @@ fun PixelStudioScreen(
 
     BackHandler(enabled = isPlacingRef) {
         onCancelReferencePlacement()
+    }
+    BackHandler(enabled = !isPlacingRef && uiState.boneRig.boneModeActive) {
+        onSetBoneModeActive(false)
     }
 
     Scaffold(
@@ -296,7 +338,9 @@ fun PixelStudioScreen(
                             onToggleGrid = onToggleGrid,
                             onCycleMirrorMode = onCycleMirrorMode,
                             onOpenLayersSheet = { activeSheet = StudioSheet.LAYERS },
-                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE },
+                            onOpenBonesSheet = { activeSheet = StudioSheet.BONES },
+                            onOpenTemplatesSheet = { activeSheet = StudioSheet.TEMPLATES }
                         )
                     }
 
@@ -329,7 +373,11 @@ fun PixelStudioScreen(
                                 onStrokeMove = onStrokeMove,
                                 onStrokeEnd = onStrokeEnd,
                                 onStrokeCancel = onStrokeCancel,
-                                onTransformActiveRef = onTransformActiveRef
+                                onTransformActiveRef = onTransformActiveRef,
+                                boneRig = uiState.boneRig,
+                                onBeginBoneDrag = onBeginBoneDrag,
+                                onDragBone = onDragBone,
+                                onEndBoneDrag = onEndBoneDrag
                             )
                             CanvasOverlayBadges(
                                 uiState = uiState,
@@ -342,6 +390,9 @@ fun PixelStudioScreen(
                                 onRefFitModeChange = { m -> adjustingRef?.let { onReferenceFitModeChange(it.id, m) } },
                                 onResetRefTransform = { adjustingRef?.let { onResetReferenceTransform(it.id) } },
                                 onOpenTraceSheet = { activeSheet = StudioSheet.TRACE },
+                                onOpenBonesSheet = { activeSheet = StudioSheet.BONES },
+                                onSetBoneModeActive = onSetBoneModeActive,
+                                onSetBoneInteractionMode = onSetBoneInteractionMode,
                                 onCopySelection = onCopySelection,
                                 onPasteSelection = onPasteSelection,
                                 onFlipSelectionH = onFlipSelectionH,
@@ -417,7 +468,11 @@ fun PixelStudioScreen(
                             onStrokeMove = onStrokeMove,
                             onStrokeEnd = onStrokeEnd,
                             onStrokeCancel = onStrokeCancel,
-                            onTransformActiveRef = onTransformActiveRef
+                            onTransformActiveRef = onTransformActiveRef,
+                            boneRig = uiState.boneRig,
+                            onBeginBoneDrag = onBeginBoneDrag,
+                            onDragBone = onDragBone,
+                            onEndBoneDrag = onEndBoneDrag
                         )
                         CanvasOverlayBadges(
                             uiState = uiState,
@@ -430,6 +485,9 @@ fun PixelStudioScreen(
                             onRefFitModeChange = { m -> adjustingRef?.let { onReferenceFitModeChange(it.id, m) } },
                             onResetRefTransform = { adjustingRef?.let { onResetReferenceTransform(it.id) } },
                             onOpenTraceSheet = { activeSheet = StudioSheet.TRACE },
+                            onOpenBonesSheet = { activeSheet = StudioSheet.BONES },
+                            onSetBoneModeActive = onSetBoneModeActive,
+                            onSetBoneInteractionMode = onSetBoneInteractionMode,
                             onCopySelection = onCopySelection,
                             onPasteSelection = onPasteSelection,
                             onFlipSelectionH = onFlipSelectionH,
@@ -475,7 +533,9 @@ fun PixelStudioScreen(
                             onToggleGrid = onToggleGrid,
                             onCycleMirrorMode = onCycleMirrorMode,
                             onOpenLayersSheet = { activeSheet = StudioSheet.LAYERS },
-                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE }
+                            onOpenTraceSheet = { activeSheet = StudioSheet.TRACE },
+                            onOpenBonesSheet = { activeSheet = StudioSheet.BONES },
+                            onOpenTemplatesSheet = { activeSheet = StudioSheet.TEMPLATES }
                         )
                     }
                 }
@@ -593,24 +653,77 @@ fun PixelStudioScreen(
                     onToggleOnionSkinNextFrame = onToggleOnionSkinNextFrame,
                     onDismiss = { activeSheet = StudioSheet.NONE }
                 )
+                StudioSheet.BONES -> BonesSheetContent(
+                    boneRig = uiState.boneRig,
+                    layers = uiState.layers,
+                    activeLayerId = uiState.activeLayerId,
+                    frames = uiState.frames,
+                    activeFrameIndex = uiState.activeFrameIndex,
+                    hasSelection = uiState.selection.hasSelection,
+                    onSetBoneModeActive = onSetBoneModeActive,
+                    onSetInteractionMode = onSetBoneInteractionMode,
+                    onToggleShowOverlay = onToggleShowBonesOverlay,
+                    onToggleUseRotSprite = onToggleUseRotSprite,
+                    onSelectBone = onSelectBone,
+                    onAddBone = onAddBone,
+                    onRenameBone = onRenameBone,
+                    onSetBoneParent = onSetBoneParent,
+                    onAttachLayerToBone = onAttachLayerToBone,
+                    onAttachSelectionToBone = onAttachSelectionToBone,
+                    onDetachPixelsFromBone = onDetachPixelsFromBone,
+                    onDeleteBone = onDeleteBone,
+                    onSetBoneRotation = onSetBoneRotation,
+                    onResetBonePose = onResetBonePose,
+                    onResetAllPoses = onResetAllBonePoses,
+                    onGenerateInBetweens = onGenerateInBetweenFrames,
+                    onOpenTemplates = { activeSheet = StudioSheet.TEMPLATES },
+                    onDismiss = { activeSheet = StudioSheet.NONE }
+                )
+                StudioSheet.TEMPLATES -> TemplatesSheetContent(
+                    customTemplates = uiState.customTemplates,
+                    activeTemplateId = uiState.activeTemplateId,
+                    currentBoneCount = uiState.boneRig.bones.size,
+                    currentFrameCount = uiState.frames.size,
+                    onApplyTemplate = onApplyBoneTemplate,
+                    onGenerateAnimation = onGenerateTemplateAnimation,
+                    onOpenBonesSheet = { activeSheet = StudioSheet.BONES },
+                    onSaveCurrentAsTemplate = onSaveCurrentRigAsTemplate,
+                    onDeleteCustomTemplate = onDeleteCustomTemplate,
+                    onDismiss = { activeSheet = StudioSheet.NONE }
+                )
                 StudioSheet.EXPORT -> {
                     val snapshotFrames = remember(uiState.canvasRevision, uiState.frames.size) {
                         allFramesSnapshotProvider()
                     }
                     ExportSheetContent(
+                        projectName = uiState.activeProject.name,
                         allFrames = snapshotFrames,
+                        frameSummaries = uiState.frames,
                         activeFrameIndex = uiState.activeFrameIndex,
                         canvasWidth = uiState.canvasWidth,
                         canvasHeight = uiState.canvasHeight,
                         canvasRevision = uiState.canvasRevision,
+                        playbackFps = uiState.playbackFps,
                         hasTraceImage = uiState.referenceImages.isNotEmpty(),
                         exportLayout = uiState.exportLayout,
                         exportBackground = uiState.exportBackground,
                         exportScale = uiState.exportScale,
+                        exportColumns = uiState.exportColumns,
+                        exportSpacing = uiState.exportSpacing,
+                        exportIncludeJson = uiState.exportIncludeJson,
+                        exportGifFps = uiState.exportGifFps,
+                        exportGifLoop = uiState.exportGifLoop,
+                        exportGifUseFrameDurations = uiState.exportGifUseFrameDurations,
                         isExporting = uiState.isExporting,
                         onSelectLayout = onSelectExportLayout,
                         onSelectBackground = onSelectExportBackground,
                         onSelectScale = onSelectExportScale,
+                        onSelectColumns = onSelectExportColumns,
+                        onSelectSpacing = onSelectExportSpacing,
+                        onToggleIncludeJson = onToggleExportIncludeJson,
+                        onSetGifFps = onSetExportGifFps,
+                        onToggleGifLoop = onToggleExportGifLoop,
+                        onToggleGifUseFrameDurations = onToggleExportGifUseFrameDurations,
                         onSaveToPhotos = onSaveToPhotos,
                         onSharePng = onSharePng,
                         onDismiss = { activeSheet = StudioSheet.NONE }
@@ -762,6 +875,9 @@ private fun CanvasOverlayBadges(
     onRefFitModeChange: (TraceFitMode) -> Unit,
     onResetRefTransform: () -> Unit,
     onOpenTraceSheet: () -> Unit,
+    onOpenBonesSheet: () -> Unit,
+    onSetBoneModeActive: (Boolean) -> Unit,
+    onSetBoneInteractionMode: (BoneInteractionMode) -> Unit,
     onCopySelection: () -> Unit,
     onPasteSelection: () -> Unit,
     onFlipSelectionH: () -> Unit,
@@ -869,7 +985,21 @@ private fun CanvasOverlayBadges(
         }
 
         AnimatedVisibility(
-            visible = adjustingRef == null && uiState.referenceImages.isEmpty() && uiState.drawnPixelCount == 0 && uiState.frames.size == 1 && uiState.selectedTool != PixelTool.SELECT,
+            visible = adjustingRef == null && uiState.boneRig.boneModeActive,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            BonePoseActionBar(
+                selectedBoneName = uiState.boneRig.selectedBone?.name ?: "No bone",
+                selectedAngleDeg = uiState.boneRig.selectedBone?.id?.let { uiState.boneRig.activeFramePoses[it]?.rotationDeg } ?: 0f,
+                interactionMode = uiState.boneRig.interactionMode,
+                onSetMode = onSetBoneInteractionMode,
+                onOpenRigSheet = onOpenBonesSheet,
+                onDone = { onSetBoneModeActive(false) }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = adjustingRef == null && !uiState.boneRig.boneModeActive && uiState.referenceImages.isEmpty() && uiState.drawnPixelCount == 0 && uiState.frames.size == 1 && uiState.selectedTool != PixelTool.SELECT,
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Surface(
@@ -968,7 +1098,9 @@ private fun BottomStudioDock(
     onToggleGrid: () -> Unit,
     onCycleMirrorMode: () -> Unit,
     onOpenLayersSheet: () -> Unit,
-    onOpenTraceSheet: () -> Unit
+    onOpenTraceSheet: () -> Unit,
+    onOpenBonesSheet: () -> Unit,
+    onOpenTemplatesSheet: () -> Unit
 ) {
     Surface(color = StudioRailBg, modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -1087,6 +1219,24 @@ private fun BottomStudioDock(
                 ToolButton(Icons.Default.Colorize, "Pick", uiState.selectedTool == PixelTool.EYEDROPPER, "tool_eyedropper") { onSelectTool(PixelTool.EYEDROPPER) }
                 ToolButton(Icons.Default.PanTool, "Pan", uiState.selectedTool == PixelTool.PAN, "tool_pan") { onSelectTool(PixelTool.PAN) }
                 ToolButton(Icons.Default.Layers, "Layers ${uiState.layers.size}", uiState.layers.size > 1, "tool_layers", StudioMint, StudioMintDark, onOpenLayersSheet)
+                ToolButton(
+                    Icons.Default.AccessibilityNew,
+                    if (uiState.boneRig.boneModeActive) "Pose ON" else if (uiState.boneRig.bones.isEmpty()) "Bones" else "Bones ${uiState.boneRig.bones.size}",
+                    uiState.boneRig.boneModeActive || uiState.boneRig.bones.isNotEmpty(),
+                    "tool_bones",
+                    if (uiState.boneRig.boneModeActive) StudioMint else StudioAmber,
+                    if (uiState.boneRig.boneModeActive) StudioMintDark else StudioCardBg,
+                    onOpenBonesSheet
+                )
+                ToolButton(
+                    Icons.Default.AutoAwesome,
+                    "Rigs",
+                    uiState.activeTemplateId != null,
+                    "tool_templates",
+                    StudioSky,
+                    StudioSkyDark,
+                    onOpenTemplatesSheet
+                )
                 ToolButton(Icons.Default.Image, if (uiState.referenceImages.isEmpty()) "Refs" else "Refs ${uiState.referenceImages.size}", uiState.referenceImages.isNotEmpty(), "tool_trace", StudioSky, StudioSkyDark, onOpenTraceSheet)
                 ToolButton(Icons.Default.Grid4x4, "Grid", uiState.showGrid, "tool_grid", onClick = onToggleGrid)
                 ToolButton(Icons.Default.Flip, uiState.mirrorMode.label, uiState.mirrorMode != MirrorMode.OFF, "tool_mirror", StudioSky, StudioSkyDark, onCycleMirrorMode)
@@ -1104,7 +1254,9 @@ private fun VerticalToolRail(
     onToggleGrid: () -> Unit,
     onCycleMirrorMode: () -> Unit,
     onOpenLayersSheet: () -> Unit,
-    onOpenTraceSheet: () -> Unit
+    onOpenTraceSheet: () -> Unit,
+    onOpenBonesSheet: () -> Unit,
+    onOpenTemplatesSheet: () -> Unit
 ) {
     Surface(
         color = StudioRailBg,
@@ -1146,6 +1298,24 @@ private fun VerticalToolRail(
             }
             HorizontalDivider(color = StudioHairline, modifier = Modifier.padding(horizontal = 12.dp))
             ToolButton(Icons.Default.Layers, "Layers", uiState.layers.size > 1, "tool_layers", StudioMint, StudioMintDark, onOpenLayersSheet)
+            ToolButton(
+                Icons.Default.AccessibilityNew,
+                if (uiState.boneRig.boneModeActive) "Pose ON" else "Bones",
+                uiState.boneRig.boneModeActive || uiState.boneRig.bones.isNotEmpty(),
+                "tool_bones",
+                if (uiState.boneRig.boneModeActive) StudioMint else StudioAmber,
+                if (uiState.boneRig.boneModeActive) StudioMintDark else StudioCardBg,
+                onOpenBonesSheet
+            )
+            ToolButton(
+                Icons.Default.AutoAwesome,
+                "Rigs",
+                uiState.activeTemplateId != null,
+                "tool_templates",
+                StudioSky,
+                StudioSkyDark,
+                onOpenTemplatesSheet
+            )
             ToolButton(Icons.Default.Image, "Refs", uiState.referenceImages.isNotEmpty(), "tool_trace", StudioSky, StudioSkyDark, onOpenTraceSheet)
             ToolButton(Icons.Default.Grid4x4, "Grid", uiState.showGrid, "tool_grid", onClick = onToggleGrid)
             ToolButton(Icons.Default.Flip, "Mirror", uiState.mirrorMode != MirrorMode.OFF, "tool_mirror", StudioSky, StudioSkyDark, onCycleMirrorMode)
@@ -1308,6 +1478,66 @@ private fun TracePlacementBar(
                     Spacer(Modifier.width(6.dp))
                     Text("Accept", fontWeight = FontWeight.Bold)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BonePoseActionBar(
+    selectedBoneName: String,
+    selectedAngleDeg: Float,
+    interactionMode: BoneInteractionMode,
+    onSetMode: (BoneInteractionMode) -> Unit,
+    onOpenRigSheet: () -> Unit,
+    onDone: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = StudioRailBg.copy(alpha = 0.96f),
+        border = BorderStroke(1.5.dp, if (interactionMode == BoneInteractionMode.PIVOT) StudioAmber else StudioMint.copy(alpha = 0.85f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .horizontalScroll(rememberScrollState())
+            .testTag("bone_pose_action_bar")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 4.dp)) {
+                Text(selectedBoneName, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = StudioInk, maxLines = 1)
+                Text("${selectedAngleDeg.roundToInt()}°", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp, color = StudioAmber)
+            }
+            FilterChip(
+                selected = interactionMode == BoneInteractionMode.ROTATE,
+                onClick = { onSetMode(BoneInteractionMode.ROTATE) },
+                leadingIcon = { Icon(Icons.Default.RotateRight, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                label = { Text("Rotate", fontSize = 11.sp) },
+                modifier = Modifier.height(48.dp).testTag("pose_bar_rotate_chip")
+            )
+            FilterChip(
+                selected = interactionMode == BoneInteractionMode.PIVOT,
+                onClick = { onSetMode(BoneInteractionMode.PIVOT) },
+                leadingIcon = { Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                label = { Text("Pivot", fontSize = 11.sp) },
+                modifier = Modifier.height(48.dp).testTag("pose_bar_pivot_chip")
+            )
+            OutlinedButton(
+                onClick = onOpenRigSheet,
+                modifier = Modifier.height(48.dp).testTag("pose_bar_rig_button")
+            ) {
+                Text("Rig", fontSize = 11.sp)
+            }
+            Button(
+                onClick = onDone,
+                colors = ButtonDefaults.buttonColors(containerColor = StudioMint, contentColor = Color(0xFF052E16)),
+                modifier = Modifier.height(48.dp).testTag("pose_bar_done_button")
+            ) {
+                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Done", fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

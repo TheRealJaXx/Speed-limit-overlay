@@ -3,6 +3,8 @@ package com.example.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.example.model.BoneDefinition
+import com.example.model.BonePixelAttachment
 import com.example.model.CanvasBackdrop
 import com.example.model.CanvasConstraints
 import com.example.model.LayerMeta
@@ -36,7 +38,10 @@ data class LoadedProject(
     val playbackFps: Int,
     val loopPlayback: Boolean,
     val referenceImages: List<ReferenceImageItem>,
-    val referenceBitmaps: Map<String, Bitmap>
+    val referenceBitmaps: Map<String, Bitmap>,
+    val bones: List<BoneDefinition> = emptyList(),
+    val boneAttachments: Map<String, BonePixelAttachment> = emptyMap(),
+    val useRotSprite: Boolean = true
 )
 
 data class ProjectIndex(
@@ -73,6 +78,8 @@ class ProjectRepository(private val context: Context) {
     private fun legacyProjectTraceFile(id: String): File = File(projectDir(id), "trace_reference.png")
     private fun refsDir(id: String): File = File(projectDir(id), "refs")
     private fun refImageFile(projectId: String, refId: String): File = File(refsDir(projectId), "$refId.png")
+    private fun bonesDir(id: String): File = File(projectDir(id), "bones")
+    private fun boneAttachmentFile(projectId: String, boneId: String): File = File(bonesDir(projectId), "$boneId.png")
     private fun thumbFile(id: String): File = File(projectDir(id), "thumb.png")
 
     suspend fun loadIndexOrMigrate(): ProjectIndex = withContext(Dispatchers.IO) {
@@ -159,6 +166,10 @@ class ProjectRepository(private val context: Context) {
         // Load multi-reference images (with automatic migration of legacy single trace_reference.png)
         val (refs, refBitmaps) = loadReferenceImages(projectId, metaJson)
 
+        // Load Phase 4 bones and any pixel attachments
+        val (bones, boneAttachments) = loadBones(projectId, metaJson)
+        val useRotSprite = metaJson?.optBoolean("useRotSprite", true) ?: true
+
         val activeLayerId = if (canvasData.layers.any { it.id == canvasData.activeLayerId }) {
             canvasData.activeLayerId
         } else {
@@ -178,8 +189,72 @@ class ProjectRepository(private val context: Context) {
             playbackFps = playbackFps,
             loopPlayback = loopPlayback,
             referenceImages = refs,
-            referenceBitmaps = refBitmaps
+            referenceBitmaps = refBitmaps,
+            bones = bones,
+            boneAttachments = boneAttachments,
+            useRotSprite = useRotSprite
         )
+    }
+
+    private fun loadBones(
+        projectId: String,
+        metaJson: JSONObject?
+    ): Pair<List<BoneDefinition>, Map<String, BonePixelAttachment>> {
+        val arr = metaJson?.optJSONArray("bones") ?: return emptyList<BoneDefinition>() to emptyMap()
+        val bones = ArrayList<BoneDefinition>(arr.length())
+        val attachments = LinkedHashMap<String, BonePixelAttachment>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val parentId = if (obj.has("parentId") && !obj.isNull("parentId")) {
+                obj.optString("parentId").takeIf { it.isNotBlank() }
+            } else null
+            val attachedLayerId = if (obj.has("attachedLayerId") && !obj.isNull("attachedLayerId")) {
+                obj.optLong("attachedLayerId", -1L).takeIf { it > 0L }
+            } else null
+
+            var hasPixAttach = false
+            var pixAttachLayerId: Long? = null
+            val attachJson = obj.optJSONObject("pixelAttachment")
+            if (attachJson != null) {
+                val file = boneAttachmentFile(projectId, id)
+                if (file.exists()) {
+                    val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+                    if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                        val pixels = IntArray(bmp.width * bmp.height)
+                        bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                        val srcLayerId = attachJson.optLong("sourceLayerId", 1L)
+                        attachments[id] = BonePixelAttachment(
+                            pixels = pixels,
+                            width = bmp.width,
+                            height = bmp.height,
+                            anchorX = attachJson.optDouble("anchorX", 0.0).toFloat(),
+                            anchorY = attachJson.optDouble("anchorY", 0.0).toFloat(),
+                            sourceLayerId = srcLayerId
+                        )
+                        hasPixAttach = true
+                        pixAttachLayerId = srcLayerId
+                        bmp.recycle()
+                    }
+                }
+            }
+
+            bones.add(
+                BoneDefinition(
+                    id = id,
+                    name = obj.optString("name", "Bone ${i + 1}"),
+                    parentId = parentId,
+                    restPivotX = obj.optDouble("restPivotX", 0.0).toFloat(),
+                    restPivotY = obj.optDouble("restPivotY", 0.0).toFloat(),
+                    length = obj.optDouble("length", 8.0).toFloat().coerceAtLeast(1f),
+                    restAngleDeg = obj.optDouble("restAngleDeg", -90.0).toFloat(),
+                    attachedLayerId = attachedLayerId,
+                    hasPixelAttachment = hasPixAttach,
+                    pixelAttachmentLayerId = pixAttachLayerId
+                )
+            )
+        }
+        return bones to attachments
     }
 
     private fun loadReferenceImages(
@@ -255,7 +330,10 @@ class ProjectRepository(private val context: Context) {
         showGrid: Boolean,
         playbackFps: Int,
         loopPlayback: Boolean,
-        referenceImages: List<ReferenceImageItem>
+        referenceImages: List<ReferenceImageItem>,
+        bones: List<BoneDefinition> = emptyList(),
+        boneAttachments: Map<String, BonePixelAttachment> = emptyMap(),
+        useRotSprite: Boolean = true
     ): ProjectMeta = withContext(Dispatchers.IO) {
         projectDir(meta.id).mkdirs()
         val updatedMeta = meta.copy(
@@ -302,7 +380,10 @@ class ProjectRepository(private val context: Context) {
             loopPlayback = loopPlayback,
             frameDurations = frameDurations,
             frameBonePoses = frameBonePoses,
-            referenceImages = referenceImages
+            referenceImages = referenceImages,
+            bones = bones,
+            boneAttachments = boneAttachments,
+            useRotSprite = useRotSprite
         )
 
         val current = readIndex() ?: ProjectIndex(finalMeta.id, emptyList())
@@ -386,11 +467,11 @@ class ProjectRepository(private val context: Context) {
         srcDir.listFiles()?.forEach { f ->
             if (f.isFile && !f.name.endsWith(".tmp")) {
                 f.copyTo(File(dstDir, f.name), overwrite = true)
-            } else if (f.isDirectory && f.name == "refs") {
-                val dstRefs = refsDir(newId).apply { mkdirs() }
-                f.listFiles()?.forEach { rf ->
-                    if (rf.isFile && !rf.name.endsWith(".tmp")) {
-                        rf.copyTo(File(dstRefs, rf.name), overwrite = true)
+            } else if (f.isDirectory && (f.name == "refs" || f.name == "bones")) {
+                val dstSub = File(dstDir, f.name).apply { mkdirs() }
+                f.listFiles()?.forEach { sf ->
+                    if (sf.isFile && !sf.name.endsWith(".tmp")) {
+                        sf.copyTo(File(dstSub, sf.name), overwrite = true)
                     }
                 }
             }
@@ -474,6 +555,34 @@ class ProjectRepository(private val context: Context) {
                 val legacy = legacyProjectTraceFile(projectId)
                 if (legacy.exists()) legacy.delete()
             }
+        }
+    }
+
+    suspend fun saveBoneAttachment(projectId: String, boneId: String, attachment: BonePixelAttachment) =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val dir = bonesDir(projectId).apply { mkdirs() }
+                val bmp = Bitmap.createBitmap(
+                    attachment.pixels,
+                    attachment.width,
+                    attachment.height,
+                    Bitmap.Config.ARGB_8888
+                )
+                val temp = File(dir, "$boneId.png.tmp")
+                FileOutputStream(temp).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                bmp.recycle()
+                val target = boneAttachmentFile(projectId, boneId)
+                if (target.exists()) target.delete()
+                temp.renameTo(target)
+            }
+        }
+
+    suspend fun deleteBoneAttachment(projectId: String, boneId: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val target = boneAttachmentFile(projectId, boneId)
+            if (target.exists()) target.delete()
         }
     }
 
@@ -746,7 +855,10 @@ class ProjectRepository(private val context: Context) {
         referenceImages: List<ReferenceImageItem>,
         loopPlayback: Boolean = true,
         frameDurations: List<Int?> = emptyList(),
-        frameBonePoses: List<String> = emptyList()
+        frameBonePoses: List<String> = emptyList(),
+        bones: List<BoneDefinition> = emptyList(),
+        boneAttachments: Map<String, BonePixelAttachment> = emptyMap(),
+        useRotSprite: Boolean = true
     ) {
         val json = JSONObject().apply {
             put("id", meta.id)
@@ -762,6 +874,7 @@ class ProjectRepository(private val context: Context) {
             put("showGrid", showGrid)
             put("playbackFps", playbackFps)
             put("loopPlayback", loopPlayback)
+            put("useRotSprite", useRotSprite)
             val durationsArr = JSONArray()
             frameDurations.forEach { d ->
                 if (d != null) durationsArr.put(d) else durationsArr.put(JSONObject.NULL)
@@ -770,6 +883,28 @@ class ProjectRepository(private val context: Context) {
             val posesArr = JSONArray()
             frameBonePoses.forEach { p -> posesArr.put(p) }
             put("frameBonePoses", posesArr)
+            val bonesArr = JSONArray()
+            bones.forEach { b ->
+                bonesArr.put(JSONObject().apply {
+                    put("id", b.id)
+                    put("name", b.name)
+                    if (b.parentId != null) put("parentId", b.parentId) else put("parentId", JSONObject.NULL)
+                    put("restPivotX", b.restPivotX.toDouble())
+                    put("restPivotY", b.restPivotY.toDouble())
+                    put("length", b.length.toDouble())
+                    put("restAngleDeg", b.restAngleDeg.toDouble())
+                    if (b.attachedLayerId != null) put("attachedLayerId", b.attachedLayerId) else put("attachedLayerId", JSONObject.NULL)
+                    val att = boneAttachments[b.id]
+                    if (att != null) {
+                        put("pixelAttachment", JSONObject().apply {
+                            put("anchorX", att.anchorX.toDouble())
+                            put("anchorY", att.anchorY.toDouble())
+                            put("sourceLayerId", att.sourceLayerId)
+                        })
+                    }
+                })
+            }
+            put("bones", bonesArr)
             val refsArr = JSONArray()
             referenceImages.forEach { ref ->
                 refsArr.put(JSONObject().apply {

@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -44,6 +45,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.data.BoneEngine
+import com.example.model.BoneInteractionMode
+import com.example.model.BoneRigState
 import com.example.model.CanvasBackdrop
 import com.example.model.CanvasConstraints
 import com.example.model.GridPoint
@@ -62,11 +66,15 @@ import com.example.ui.theme.StudioCanvasBg
 import com.example.ui.theme.StudioHairline
 import com.example.ui.theme.StudioMint
 import com.example.ui.theme.StudioSky
+import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Composable
 fun PixelCanvasView(
@@ -96,6 +104,10 @@ fun PixelCanvasView(
     onStrokeEnd: () -> Unit,
     onStrokeCancel: () -> Unit,
     onTransformActiveRef: (scaleDelta: Float, oxDeltaFraction: Float, oyDeltaFraction: Float) -> Unit,
+    boneRig: BoneRigState = BoneRigState(),
+    onBeginBoneDrag: (boneId: String, isPivotHandle: Boolean, canvasX: Float, canvasY: Float) -> Unit = { _, _, _, _ -> },
+    onDragBone: (canvasX: Float, canvasY: Float) -> Unit = { _, _ -> },
+    onEndBoneDrag: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -239,6 +251,12 @@ fun PixelCanvasView(
     val latestOnCancel by rememberUpdatedState(onStrokeCancel)
     val latestOnTransformTrace by rememberUpdatedState(onTransformActiveRef)
     val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
+    val latestBoneRig by rememberUpdatedState(boneRig)
+    val latestOnBeginBoneDrag by rememberUpdatedState(onBeginBoneDrag)
+    val latestOnDragBone by rememberUpdatedState(onDragBone)
+    val latestOnEndBoneDrag by rememberUpdatedState(onEndBoneDrag)
+    val pivotHitRadiusPx = with(density) { 24.dp.toPx() }
+    val boneHitRadiusPx = with(density) { 22.dp.toPx() }
     val latestWidth by rememberUpdatedState(canvasWidth)
     val latestHeight by rememberUpdatedState(canvasHeight)
     val latestMaxZoom by rememberUpdatedState(maxZoom)
@@ -285,6 +303,7 @@ fun PixelCanvasView(
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
                         var multiTouchActive = false
                         var drawingStarted = false
+                        var boneDragStarted = false
                         var lastCellX = -1
                         var lastCellY = -1
 
@@ -299,7 +318,49 @@ fun PixelCanvasView(
                             return null
                         }
 
-                        if (!latestTraceAdjust && latestTool != PixelTool.PAN) {
+                        if (!latestTraceAdjust && latestBoneRig.boneModeActive && latestBoneRig.bones.isNotEmpty()) {
+                            val cs = latestCellSize
+                            if (cs > 0f) {
+                                // 1. Hit-test pivot circles first
+                                var hitBoneId: String? = null
+                                var hitIsPivot = false
+                                var bestDist = Float.MAX_VALUE
+                                for (bone in latestBoneRig.bones) {
+                                    val w = latestBoneRig.worldTransforms[bone.id] ?: continue
+                                    val sx = latestOriginX + w.pivotX * cs
+                                    val sy = latestOriginY + w.pivotY * cs
+                                    val d = hypot(firstDown.position.x - sx, firstDown.position.y - sy)
+                                    if (d <= pivotHitRadiusPx && d < bestDist) {
+                                        bestDist = d
+                                        hitBoneId = bone.id
+                                        hitIsPivot = true
+                                    }
+                                }
+                                // 2. Hit-test bone bodies / tips if no pivot matched
+                                if (hitBoneId == null) {
+                                    for (bone in latestBoneRig.bones) {
+                                        val w = latestBoneRig.worldTransforms[bone.id] ?: continue
+                                        val x1 = latestOriginX + w.pivotX * cs
+                                        val y1 = latestOriginY + w.pivotY * cs
+                                        val x2 = latestOriginX + w.tipX * cs
+                                        val y2 = latestOriginY + w.tipY * cs
+                                        val d = BoneEngine.distanceToSegment(firstDown.position.x, firstDown.position.y, x1, y1, x2, y2)
+                                        if (d <= boneHitRadiusPx && d < bestDist) {
+                                            bestDist = d
+                                            hitBoneId = bone.id
+                                            hitIsPivot = false
+                                        }
+                                    }
+                                }
+                                if (hitBoneId != null) {
+                                    val cx = (firstDown.position.x - latestOriginX) / cs
+                                    val cy = (firstDown.position.y - latestOriginY) / cs
+                                    boneDragStarted = true
+                                    latestOnBeginBoneDrag(hitBoneId, hitIsPivot, cx, cy)
+                                    firstDown.consume()
+                                }
+                            }
+                        } else if (!latestTraceAdjust && latestTool != PixelTool.PAN) {
                             val startCell = screenToCell(firstDown.position)
                             if (startCell != null) {
                                 drawingStarted = true
@@ -324,6 +385,10 @@ fun PixelCanvasView(
                                         latestOnCancel()
                                         drawingStarted = false
                                     }
+                                    if (boneDragStarted) {
+                                        latestOnEndBoneDrag()
+                                        boneDragStarted = false
+                                    }
                                 }
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
@@ -345,7 +410,15 @@ fun PixelCanvasView(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             } else if (pressedChanges.size == 1 && !multiTouchActive) {
                                 val pointer = pressedChanges.first()
-                                if (latestTraceAdjust) {
+                                if (boneDragStarted) {
+                                    val cs = latestCellSize
+                                    if (cs > 0f) {
+                                        val cx = (pointer.position.x - latestOriginX) / cs
+                                        val cy = (pointer.position.y - latestOriginY) / cs
+                                        latestOnDragBone(cx, cy)
+                                    }
+                                    pointer.consume()
+                                } else if (latestTraceAdjust) {
                                     val delta = pointer.position - prevSinglePos
                                     val dw = max(latestBaseDrawW * zoom, 1f)
                                     val dh = max(latestBaseDrawH * zoom, 1f)
@@ -354,7 +427,7 @@ fun PixelCanvasView(
                                     }
                                     prevSinglePos = pointer.position
                                     pointer.consume()
-                                } else if (latestTool == PixelTool.PAN) {
+                                } else if (latestTool == PixelTool.PAN || latestBoneRig.boneModeActive) {
                                     val delta = pointer.position - prevSinglePos
                                     panX = (panX + delta.x)
                                         .coerceIn(-viewportW * 1.1f * zoom, viewportW * 1.1f * zoom)
@@ -381,6 +454,9 @@ fun PixelCanvasView(
                             }
                         } while (event.changes.any { it.pressed })
 
+                        if (boneDragStarted && !multiTouchActive) {
+                            latestOnEndBoneDrag()
+                        }
                         if (drawingStarted && !multiTouchActive) {
                             latestOnEnd()
                         }
@@ -712,11 +788,99 @@ fun PixelCanvasView(
 
                 // Crisp Outer Canvas Frame
                 drawRect(
-                    color = frameBorderColor,
+                    color = if (boneRig.boneModeActive) StudioMint.copy(alpha = 0.7f) else frameBorderColor,
                     topLeft = Offset(left, top),
                     size = Size(drawW, drawH),
-                    style = Stroke(width = if (isAdjustingAnyRef) 3f else 2f)
+                    style = Stroke(width = if (isAdjustingAnyRef || boneRig.boneModeActive) 3f else 2f)
                 )
+
+                // Phase 4: Interactive Bone Skeleton Overlay (drawn crisply over canvas)
+                if (boneRig.showBonesOverlay && boneRig.bones.isNotEmpty()) {
+                    val isPivotMode = boneRig.boneModeActive && boneRig.interactionMode == BoneInteractionMode.PIVOT
+                    val boneAlpha = if (boneRig.boneModeActive) 1f else 0.55f
+
+                    // Parent-child dashed connectors
+                    for (bone in boneRig.bones) {
+                        val pid = bone.parentId ?: continue
+                        val pWorld = boneRig.worldTransforms[pid] ?: continue
+                        val cWorld = boneRig.worldTransforms[bone.id] ?: continue
+                        drawLine(
+                            color = StudioSky.copy(alpha = 0.65f * boneAlpha),
+                            start = Offset(left + pWorld.pivotX * cellSize, top + pWorld.pivotY * cellSize),
+                            end = Offset(left + cWorld.pivotX * cellSize, top + cWorld.pivotY * cellSize),
+                            strokeWidth = 2.5f,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                        )
+                    }
+
+                    // Bone diamonds & joint handles
+                    for (bone in boneRig.bones) {
+                        val w = boneRig.worldTransforms[bone.id] ?: continue
+                        val isSelected = bone.id == boneRig.selectedBoneId
+                        val pScreen = Offset(left + w.pivotX * cellSize, top + w.pivotY * cellSize)
+                        val tScreen = Offset(left + w.tipX * cellSize, top + w.tipY * cellSize)
+                        val dx = tScreen.x - pScreen.x
+                        val dy = tScreen.y - pScreen.y
+                        val len = hypot(dx, dy).coerceAtLeast(1f)
+                        val nx = -dy / len
+                        val ny = dx / len
+                        val shoulderDist = (len * 0.22f).coerceAtMost(24f)
+                        val halfWidth = (len * 0.16f).coerceIn(5f, 16f)
+                        val sx = pScreen.x + (dx / len) * shoulderDist
+                        val sy = pScreen.y + (dy / len) * shoulderDist
+
+                        val boneColor = when {
+                            isSelected && isPivotMode -> StudioAmber
+                            isSelected -> StudioMint
+                            else -> StudioSky
+                        }
+
+                        val diamond = Path().apply {
+                            moveTo(pScreen.x, pScreen.y)
+                            lineTo(sx + nx * halfWidth, sy + ny * halfWidth)
+                            lineTo(tScreen.x, tScreen.y)
+                            lineTo(sx - nx * halfWidth, sy - ny * halfWidth)
+                            close()
+                        }
+                        drawPath(diamond, color = boneColor.copy(alpha = (if (isSelected) 0.30f else 0.18f) * boneAlpha))
+                        drawPath(diamond, color = boneColor.copy(alpha = 0.92f * boneAlpha), style = Stroke(width = if (isSelected) 3f else 2f))
+
+                        // Tip handle (rotate grip)
+                        drawCircle(
+                            color = Color(0xCC0E1016),
+                            radius = if (isSelected) 8f else 6f,
+                            center = tScreen
+                        )
+                        drawCircle(
+                            color = boneColor.copy(alpha = boneAlpha),
+                            radius = if (isSelected) 6f else 4.5f,
+                            center = tScreen
+                        )
+
+                        // Pivot handle (move/adjust hinge)
+                        val pivotOuter = when {
+                            isSelected && isPivotMode -> 13f
+                            isSelected -> 11f
+                            else -> 8.5f
+                        }
+                        drawCircle(
+                            color = Color(0xEE0E1016),
+                            radius = pivotOuter + 2f,
+                            center = pScreen
+                        )
+                        drawCircle(
+                            color = (if (isPivotMode && isSelected) StudioAmber else boneColor).copy(alpha = boneAlpha),
+                            radius = pivotOuter,
+                            center = pScreen,
+                            style = Stroke(width = 3f)
+                        )
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.92f * boneAlpha),
+                            radius = if (isSelected) 4f else 3f,
+                            center = pScreen
+                        )
+                    }
+                }
             }
         }
     }

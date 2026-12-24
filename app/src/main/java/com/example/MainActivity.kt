@@ -59,11 +59,24 @@ class MainActivity : ComponentActivity() {
                             is StudioEvent.ShowMessage -> {
                                 snackbarHostState.showSnackbar(event.text)
                             }
-                            is StudioEvent.SharePng -> {
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    putExtra(Intent.EXTRA_STREAM, event.uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            is StudioEvent.ShareExport -> {
+                                val sendIntent = if (event.secondaryUri != null) {
+                                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                        type = "*/*"
+                                        putParcelableArrayListExtra(
+                                            Intent.EXTRA_STREAM,
+                                            arrayListOf(event.uri, event.secondaryUri)
+                                        )
+                                        putExtra(Intent.EXTRA_SUBJECT, event.fileName.substringBeforeLast('.'))
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                } else {
+                                    Intent(Intent.ACTION_SEND).apply {
+                                        type = event.mimeType
+                                        putExtra(Intent.EXTRA_STREAM, event.uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, event.fileName)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
                                 }
                                 startActivity(Intent.createChooser(sendIntent, "Share Pixel Art"))
                             }
@@ -170,8 +183,37 @@ class MainActivity : ComponentActivity() {
                     onSelectExportLayout = viewModel::setExportLayout,
                     onSelectExportBackground = viewModel::setExportBackground,
                     onSelectExportScale = viewModel::setExportScale,
+                    onSelectExportColumns = viewModel::setExportColumns,
+                    onSelectExportSpacing = viewModel::setExportSpacing,
+                    onToggleExportIncludeJson = viewModel::setExportIncludeJson,
+                    onSetExportGifFps = viewModel::setExportGifFps,
+                    onToggleExportGifLoop = viewModel::setExportGifLoop,
+                    onToggleExportGifUseFrameDurations = viewModel::setExportGifUseFrameDurations,
                     onSaveToPhotos = viewModel::saveExportToPhotos,
-                    onSharePng = viewModel::shareExportPng
+                    onSharePng = viewModel::shareExportPng,
+                    onSetBoneModeActive = viewModel::setBoneModeActive,
+                    onSetBoneInteractionMode = viewModel::setBoneInteractionMode,
+                    onToggleShowBonesOverlay = viewModel::toggleShowBonesOverlay,
+                    onToggleUseRotSprite = viewModel::toggleUseRotSprite,
+                    onSelectBone = viewModel::selectBone,
+                    onAddBone = viewModel::addBone,
+                    onRenameBone = viewModel::renameBone,
+                    onSetBoneParent = viewModel::setBoneParent,
+                    onAttachLayerToBone = viewModel::attachLayerToBone,
+                    onAttachSelectionToBone = viewModel::attachSelectionToBone,
+                    onDetachPixelsFromBone = viewModel::detachPixelsFromBone,
+                    onDeleteBone = viewModel::deleteBone,
+                    onSetBoneRotation = viewModel::setBonePoseRotation,
+                    onResetBonePose = viewModel::resetBonePose,
+                    onResetAllBonePoses = viewModel::resetAllBonePoses,
+                    onBeginBoneDrag = viewModel::beginBoneDrag,
+                    onDragBone = viewModel::dragBone,
+                    onEndBoneDrag = viewModel::endBoneDrag,
+                    onGenerateInBetweenFrames = viewModel::generateInBetweenFrames,
+                    onApplyBoneTemplate = viewModel::applyBoneTemplate,
+                    onGenerateTemplateAnimation = viewModel::generateTemplateAnimation,
+                    onSaveCurrentRigAsTemplate = viewModel::saveCurrentRigAsTemplate,
+                    onDeleteCustomTemplate = viewModel::deleteCustomTemplate
                 )
             }
         }

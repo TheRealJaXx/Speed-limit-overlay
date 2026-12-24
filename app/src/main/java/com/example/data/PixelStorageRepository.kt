@@ -49,8 +49,24 @@ data class SavedTraceTransform(
 )
 
 sealed class ExportResult {
-    data class SavedToGallery(val fileName: String, val outputWidth: Int, val outputHeight: Int) : ExportResult()
-    data class ReadyToShare(val uri: Uri, val fileName: String, val outputWidth: Int, val outputHeight: Int) : ExportResult()
+    data class SavedToGallery(
+        val fileName: String,
+        val outputWidth: Int,
+        val outputHeight: Int,
+        val secondaryFileName: String? = null
+    ) : ExportResult()
+
+    data class ReadyToShare(
+        val uri: Uri,
+        val fileName: String,
+        val mimeType: String = "image/png",
+        val outputWidth: Int,
+        val outputHeight: Int,
+        val secondaryUri: Uri? = null,
+        val secondaryFileName: String? = null,
+        val secondaryMimeType: String? = null
+    ) : ExportResult()
+
     data class Failure(val message: String) : ExportResult()
 }
 
@@ -333,14 +349,8 @@ class PixelStorageRepository(private val context: Context) {
 
         val rawBitmap = Bitmap.createBitmap(composed, rawW, rawH, Bitmap.Config.ARGB_8888)
 
-        val desiredFactor = when (scalePreset) {
-            ExportScalePreset.X1 -> 1
-            ExportScalePreset.X4 -> 4
-            ExportScalePreset.X8 -> 8
-            ExportScalePreset.X16 -> 16
-            ExportScalePreset.AUTO_1024 -> PixelEngine.computeExportFactor(frameWidth, frameHeight, null)
-        }
-        // Guard against excessively huge bitmaps on long 128px sprite sheets
+        val desiredFactor = SpriteSheetExporter.desiredScaleFactor(frameWidth, frameHeight, scalePreset)
+        // Guard against excessively huge bitmaps on long sprite sheets
         val maxAllowedFactor = (MAX_EXPORT_WIDTH_PX / rawW).coerceAtLeast(1)
         val factor = desiredFactor.coerceAtMost(maxAllowedFactor)
 
@@ -491,8 +501,10 @@ class PixelStorageRepository(private val context: Context) {
         frameHeight: Int,
         layout: ExportLayout,
         background: ExportBackground,
-        scalePreset: ExportScalePreset
-    ): Bitmap {
+        scalePreset: ExportScalePreset,
+        columns: Int = 0,
+        spacingPx: Int = 0
+    ): Pair<Bitmap, SpriteSheetLayout?> {
         val bgArgb: Int? = when (background) {
             ExportBackground.TRANSPARENT -> null
             ExportBackground.WHITE -> 0xFFFFFFFF.toInt()
@@ -500,18 +512,29 @@ class PixelStorageRepository(private val context: Context) {
         }
 
         val isSheet = layout == ExportLayout.SPRITE_SHEET && frames.size > 1
-        val rawW = if (isSheet) frameWidth * frames.size else frameWidth
-        val rawH = frameHeight
-
-        val desiredFactor = when (scalePreset) {
-            ExportScalePreset.X1 -> 1
-            ExportScalePreset.X4 -> 4
-            ExportScalePreset.X8 -> 8
-            ExportScalePreset.X16 -> 16
-            ExportScalePreset.AUTO_1024 -> PixelEngine.computeExportFactor(frameWidth, frameHeight, null)
+        val sheetLayout = if (isSheet) {
+            SpriteSheetExporter.computeLayout(
+                frameCount = frames.size,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                requestedColumns = columns,
+                spacingPx = spacingPx
+            )
+        } else {
+            null
         }
-        val maxAllowedFactor = (MAX_EXPORT_WIDTH_PX / rawW.coerceAtLeast(1)).coerceAtLeast(1)
-        val factor = desiredFactor.coerceAtMost(maxAllowedFactor)
+        val rawW = sheetLayout?.rawWidth ?: frameWidth
+        val rawH = sheetLayout?.rawHeight ?: frameHeight
+
+        val factor = SpriteSheetExporter.computeSafeScaleFactor(
+            rawWidth = rawW,
+            rawHeight = rawH,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            preset = scalePreset,
+            maxDimensionPx = SpriteSheetExporter.MAX_PNG_DIMENSION_PX,
+            maxTotalPixels = SpriteSheetExporter.MAX_PNG_TOTAL_PIXELS
+        )
 
         val outW = rawW * factor
         val outH = rawH * factor
@@ -537,7 +560,9 @@ class PixelStorageRepository(private val context: Context) {
 
         val tileSize = com.example.model.TiledPixelBuffer.TILE_SIZE
         framesToDraw.forEachIndexed { frameIdx, frame ->
-            val frameOffsetX = frameIdx * frameWidth
+            val rect = sheetLayout?.rects?.getOrNull(frameIdx)
+            val frameOffsetX = rect?.x ?: 0
+            val frameOffsetY = rect?.y ?: 0
             frame.forEachOccupiedTile { tx, ty, tilePixels ->
                 val baseX = tx * tileSize
                 val baseY = ty * tileSize
@@ -546,9 +571,9 @@ class PixelStorageRepository(private val context: Context) {
                 if (copyW <= 0 || copyH <= 0) return@forEachOccupiedTile
                 val tileBmp = Bitmap.createBitmap(tilePixels, tileSize, tileSize, Bitmap.Config.ARGB_8888)
                 val dstLeft = (frameOffsetX + baseX) * factor
-                val dstTop = baseY * factor
+                val dstTop = (frameOffsetY + baseY) * factor
                 val dstRight = (frameOffsetX + baseX + copyW) * factor
-                val dstBottom = (baseY + copyH) * factor
+                val dstBottom = (frameOffsetY + baseY + copyH) * factor
                 canvas.drawBitmap(
                     tileBmp,
                     Rect(0, 0, copyW, copyH),
@@ -558,7 +583,7 @@ class PixelStorageRepository(private val context: Context) {
                 tileBmp.recycle()
             }
         }
-        return outBitmap
+        return outBitmap to sheetLayout
     }
 
     suspend fun saveExportTiledToGallery(
@@ -568,10 +593,26 @@ class PixelStorageRepository(private val context: Context) {
         frameHeight: Int,
         layout: ExportLayout,
         background: ExportBackground,
-        scalePreset: ExportScalePreset
+        scalePreset: ExportScalePreset,
+        projectName: String = "PixTrace",
+        columns: Int = 0,
+        spacingPx: Int = 0,
+        includeJson: Boolean = false,
+        frameDurationsMs: List<Int> = emptyList(),
+        fps: Int = 6
     ): ExportResult = withContext(Dispatchers.IO) {
-        val bitmap = try {
-            renderCleanExportBitmapTiled(frames, activeFrameIndex, frameWidth, frameHeight, layout, background, scalePreset)
+        val (bitmap, sheetLayout) = try {
+            renderCleanExportBitmapTiled(
+                frames = frames,
+                activeFrameIndex = activeFrameIndex,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                layout = layout,
+                background = background,
+                scalePreset = scalePreset,
+                columns = columns,
+                spacingPx = spacingPx
+            )
         } catch (_: OutOfMemoryError) {
             return@withContext ExportResult.Failure("Not enough memory to export at this size. Try 1× Exact scale or a smaller canvas.")
         } catch (e: Exception) {
@@ -579,13 +620,19 @@ class PixelStorageRepository(private val context: Context) {
         }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
-            "pixtrace_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}.png"
+        val stem = SpriteSheetExporter.sanitizeFileStem(projectName)
+        val isSheet = layout == ExportLayout.SPRITE_SHEET && frames.size > 1 && sheetLayout != null
+        val baseName = if (isSheet) {
+            "${stem}_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}"
         } else {
-            "pixtrace_${frameWidth}x${frameHeight}_${timestamp}.png"
+            "${stem}_${frameWidth}x${frameHeight}_${timestamp}"
         }
+        val fileName = "$baseName.png"
         val outW = bitmap.width
         val outH = bitmap.height
+        val actualFactor = if (sheetLayout != null) (outW / sheetLayout.rawWidth.coerceAtLeast(1)).coerceAtLeast(1) else 1
+
+        var savedJsonName: String? = null
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -609,14 +656,70 @@ class PixelStorageRepository(private val context: Context) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(itemUri, values, null, null)
-                ExportResult.SavedToGallery(fileName = fileName, outputWidth = outW, outputHeight = outH)
+
+                if (isSheet && includeJson) {
+                    val jsonLayout = SpriteSheetExporter.computeLayout(
+                        frameCount = frames.size,
+                        frameWidth = frameWidth,
+                        frameHeight = frameHeight,
+                        requestedColumns = columns,
+                        spacingPx = spacingPx,
+                        frameDurationsMs = frameDurationsMs,
+                        fallbackDurationMs = (1000f / fps.coerceAtLeast(1)).roundToInt()
+                    )
+                    val jsonText = SpriteSheetExporter.buildSpriteSheetJson(
+                        imageFileName = fileName,
+                        projectName = projectName,
+                        layout = jsonLayout,
+                        scaleFactor = actualFactor,
+                        fps = fps
+                    )
+                    val jsonName = "$baseName.json"
+                    if (saveJsonToDownloads(jsonName, jsonText)) {
+                        savedJsonName = jsonName
+                    }
+                }
+
+                ExportResult.SavedToGallery(
+                    fileName = fileName,
+                    outputWidth = outW,
+                    outputHeight = outH,
+                    secondaryFileName = savedJsonName
+                )
             } else {
                 val outFile = File(exportCacheDir, fileName)
                 FileOutputStream(outFile).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
                 val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-                ExportResult.ReadyToShare(uri = shareUri, fileName = fileName, outputWidth = outW, outputHeight = outH)
+                var jsonUri: Uri? = null
+                var jsonName: String? = null
+                if (isSheet && includeJson) {
+                    val jsonLayout = SpriteSheetExporter.computeLayout(
+                        frameCount = frames.size,
+                        frameWidth = frameWidth,
+                        frameHeight = frameHeight,
+                        requestedColumns = columns,
+                        spacingPx = spacingPx,
+                        frameDurationsMs = frameDurationsMs,
+                        fallbackDurationMs = (1000f / fps.coerceAtLeast(1)).roundToInt()
+                    )
+                    val jsonText = SpriteSheetExporter.buildSpriteSheetJson(fileName, projectName, jsonLayout, actualFactor, fps)
+                    jsonName = "$baseName.json"
+                    val jsonFile = File(exportCacheDir, jsonName)
+                    jsonFile.writeText(jsonText, Charsets.UTF_8)
+                    jsonUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", jsonFile)
+                }
+                ExportResult.ReadyToShare(
+                    uri = shareUri,
+                    fileName = fileName,
+                    mimeType = "image/png",
+                    outputWidth = outW,
+                    outputHeight = outH,
+                    secondaryUri = jsonUri,
+                    secondaryFileName = jsonName,
+                    secondaryMimeType = if (jsonUri != null) "application/json" else null
+                )
             }
         } catch (e: Exception) {
             ExportResult.Failure(e.localizedMessage ?: "Export failed")
@@ -632,39 +735,276 @@ class PixelStorageRepository(private val context: Context) {
         frameHeight: Int,
         layout: ExportLayout,
         background: ExportBackground,
-        scalePreset: ExportScalePreset
+        scalePreset: ExportScalePreset,
+        projectName: String = "PixTrace",
+        columns: Int = 0,
+        spacingPx: Int = 0,
+        includeJson: Boolean = false,
+        frameDurationsMs: List<Int> = emptyList(),
+        fps: Int = 6
     ): ExportResult = withContext(Dispatchers.IO) {
-        val bitmap = try {
-            renderCleanExportBitmapTiled(frames, activeFrameIndex, frameWidth, frameHeight, layout, background, scalePreset)
+        val (bitmap, sheetLayout) = try {
+            renderCleanExportBitmapTiled(
+                frames = frames,
+                activeFrameIndex = activeFrameIndex,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                layout = layout,
+                background = background,
+                scalePreset = scalePreset,
+                columns = columns,
+                spacingPx = spacingPx
+            )
         } catch (_: OutOfMemoryError) {
             return@withContext ExportResult.Failure("Not enough memory to share at this size. Try 1× Exact scale.")
         } catch (e: Exception) {
             return@withContext ExportResult.Failure("Could not render image: ${e.localizedMessage}")
         }
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
-            "pixtrace_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}.png"
+        val stem = SpriteSheetExporter.sanitizeFileStem(projectName)
+        val isSheet = layout == ExportLayout.SPRITE_SHEET && frames.size > 1 && sheetLayout != null
+        val baseName = if (isSheet) {
+            "${stem}_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}"
         } else {
-            "pixtrace_${frameWidth}x${frameHeight}_${timestamp}.png"
+            "${stem}_${frameWidth}x${frameHeight}_${timestamp}"
         }
+        val fileName = "$baseName.png"
         val outFile = File(exportCacheDir, fileName)
         val outW = bitmap.width
         val outH = bitmap.height
+        val actualFactor = if (sheetLayout != null) (outW / sheetLayout.rawWidth.coerceAtLeast(1)).coerceAtLeast(1) else 1
+
         try {
-            exportCacheDir.listFiles()?.forEach { old ->
-                if (old.isFile && System.currentTimeMillis() - old.lastModified() > 3_600_000L) old.delete()
-            }
+            cleanupExportCache()
             FileOutputStream(outFile).use { out ->
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                     return@withContext ExportResult.Failure("Failed to encode PNG.")
                 }
             }
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-            ExportResult.ReadyToShare(uri = uri, fileName = fileName, outputWidth = outW, outputHeight = outH)
+            var jsonUri: Uri? = null
+            var jsonName: String? = null
+            if (isSheet && includeJson) {
+                val jsonLayout = SpriteSheetExporter.computeLayout(
+                    frameCount = frames.size,
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    requestedColumns = columns,
+                    spacingPx = spacingPx,
+                    frameDurationsMs = frameDurationsMs,
+                    fallbackDurationMs = (1000f / fps.coerceAtLeast(1)).roundToInt()
+                )
+                val jsonText = SpriteSheetExporter.buildSpriteSheetJson(
+                    imageFileName = fileName,
+                    projectName = projectName,
+                    layout = jsonLayout,
+                    scaleFactor = actualFactor,
+                    fps = fps
+                )
+                jsonName = "$baseName.json"
+                val jsonFile = File(exportCacheDir, jsonName)
+                jsonFile.writeText(jsonText, Charsets.UTF_8)
+                jsonUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", jsonFile)
+            }
+            ExportResult.ReadyToShare(
+                uri = uri,
+                fileName = fileName,
+                mimeType = "image/png",
+                outputWidth = outW,
+                outputHeight = outH,
+                secondaryUri = jsonUri,
+                secondaryFileName = jsonName,
+                secondaryMimeType = if (jsonUri != null) "application/json" else null
+            )
         } catch (e: Exception) {
             ExportResult.Failure(e.localizedMessage ?: "Could not prepare share file.")
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    suspend fun saveGifTiledToGallery(
+        frames: List<com.example.model.TiledPixelBuffer>,
+        frameWidth: Int,
+        frameHeight: Int,
+        background: ExportBackground,
+        scalePreset: ExportScalePreset,
+        fps: Int,
+        loop: Boolean,
+        frameDurationsMs: List<Int>,
+        useFrameDurations: Boolean,
+        projectName: String = "PixTrace"
+    ): ExportResult = withContext(Dispatchers.IO) {
+        if (frames.isEmpty()) return@withContext ExportResult.Failure("No frames to export.")
+        val factor = SpriteSheetExporter.computeSafeScaleFactor(
+            rawWidth = frameWidth,
+            rawHeight = frameHeight,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            preset = scalePreset,
+            maxDimensionPx = SpriteSheetExporter.MAX_GIF_DIMENSION_PX,
+            maxTotalPixels = 1_048_576L
+        )
+        val outW = frameWidth * factor
+        val outH = frameHeight * factor
+        val transparent = background == ExportBackground.TRANSPARENT
+        val bgArgb: Int? = when (background) {
+            ExportBackground.TRANSPARENT -> null
+            ExportBackground.WHITE -> 0xFFFFFFFF.toInt()
+            ExportBackground.BLACK -> 0xFF000000.toInt()
+        }
+        val baseDelay = (1000f / fps.coerceIn(1, 30)).roundToInt().coerceAtLeast(20)
+
+        val gifFrames = try {
+            frames.mapIndexed { idx, buffer ->
+                val raw = buffer.toFlatIntArray()
+                val scaled = GifEncoder.scaleNearestNeighbor(raw, frameWidth, frameHeight, factor)
+                val delay = if (useFrameDurations) {
+                    frameDurationsMs.getOrNull(idx)?.coerceAtLeast(20) ?: baseDelay
+                } else {
+                    baseDelay
+                }
+                GifFrame(pixels = scaled, width = outW, height = outH, delayMs = delay)
+            }
+        } catch (_: OutOfMemoryError) {
+            return@withContext ExportResult.Failure("Not enough memory to encode GIF at this size. Try 1× Exact scale.")
+        }
+
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val stem = SpriteSheetExporter.sanitizeFileStem(projectName)
+        val fileName = "${stem}_${outW}x${outH}_${timestamp}.gif"
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/gif")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PixTrace")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return@withContext ExportResult.Failure("Could not create GIF in Photos.")
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    GifEncoder.encode(gifFrames, out, loop = loop, transparent = transparent, backgroundArgb = bgArgb)
+                } ?: run {
+                    resolver.delete(itemUri, null, null)
+                    return@withContext ExportResult.Failure("Could not open Photos output stream.")
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+                ExportResult.SavedToGallery(fileName = fileName, outputWidth = outW, outputHeight = outH)
+            } else {
+                val outFile = File(exportCacheDir, fileName)
+                FileOutputStream(outFile).use { out ->
+                    GifEncoder.encode(gifFrames, out, loop = loop, transparent = transparent, backgroundArgb = bgArgb)
+                }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                ExportResult.ReadyToShare(uri = uri, fileName = fileName, mimeType = "image/gif", outputWidth = outW, outputHeight = outH)
+            }
+        } catch (_: OutOfMemoryError) {
+            ExportResult.Failure("Not enough memory to encode GIF. Try 1× Exact scale.")
+        } catch (e: Exception) {
+            ExportResult.Failure(e.localizedMessage ?: "Failed to encode GIF.")
+        }
+    }
+
+    suspend fun prepareShareGifTiled(
+        frames: List<com.example.model.TiledPixelBuffer>,
+        frameWidth: Int,
+        frameHeight: Int,
+        background: ExportBackground,
+        scalePreset: ExportScalePreset,
+        fps: Int,
+        loop: Boolean,
+        frameDurationsMs: List<Int>,
+        useFrameDurations: Boolean,
+        projectName: String = "PixTrace"
+    ): ExportResult = withContext(Dispatchers.IO) {
+        if (frames.isEmpty()) return@withContext ExportResult.Failure("No frames to share.")
+        val factor = SpriteSheetExporter.computeSafeScaleFactor(
+            rawWidth = frameWidth,
+            rawHeight = frameHeight,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            preset = scalePreset,
+            maxDimensionPx = SpriteSheetExporter.MAX_GIF_DIMENSION_PX,
+            maxTotalPixels = 1_048_576L
+        )
+        val outW = frameWidth * factor
+        val outH = frameHeight * factor
+        val transparent = background == ExportBackground.TRANSPARENT
+        val bgArgb: Int? = when (background) {
+            ExportBackground.TRANSPARENT -> null
+            ExportBackground.WHITE -> 0xFFFFFFFF.toInt()
+            ExportBackground.BLACK -> 0xFF000000.toInt()
+        }
+        val baseDelay = (1000f / fps.coerceIn(1, 30)).roundToInt().coerceAtLeast(20)
+
+        val gifFrames = try {
+            frames.mapIndexed { idx, buffer ->
+                val raw = buffer.toFlatIntArray()
+                val scaled = GifEncoder.scaleNearestNeighbor(raw, frameWidth, frameHeight, factor)
+                val delay = if (useFrameDurations) {
+                    frameDurationsMs.getOrNull(idx)?.coerceAtLeast(20) ?: baseDelay
+                } else {
+                    baseDelay
+                }
+                GifFrame(pixels = scaled, width = outW, height = outH, delayMs = delay)
+            }
+        } catch (_: OutOfMemoryError) {
+            return@withContext ExportResult.Failure("Not enough memory to share GIF at this size. Try 1× Exact scale.")
+        }
+
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val stem = SpriteSheetExporter.sanitizeFileStem(projectName)
+        val fileName = "${stem}_${outW}x${outH}_${timestamp}.gif"
+        val outFile = File(exportCacheDir, fileName)
+
+        try {
+            cleanupExportCache()
+            FileOutputStream(outFile).use { out ->
+                GifEncoder.encode(gifFrames, out, loop = loop, transparent = transparent, backgroundArgb = bgArgb)
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+            ExportResult.ReadyToShare(uri = uri, fileName = fileName, mimeType = "image/gif", outputWidth = outW, outputHeight = outH)
+        } catch (_: OutOfMemoryError) {
+            ExportResult.Failure("Not enough memory to encode GIF. Try 1× Exact scale.")
+        } catch (e: Exception) {
+            ExportResult.Failure(e.localizedMessage ?: "Failed to prepare GIF share file.")
+        }
+    }
+
+    private fun saveJsonToDownloads(fileName: String, jsonText: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PixTrace")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching false
+            resolver.openOutputStream(itemUri)?.use { out ->
+                out.write(jsonText.toByteArray(Charsets.UTF_8))
+            } ?: run {
+                resolver.delete(itemUri, null, null)
+                return@runCatching false
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(itemUri, values, null, null)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun cleanupExportCache() {
+        exportCacheDir.listFiles()?.forEach { old ->
+            if (old.isFile && System.currentTimeMillis() - old.lastModified() > 3_600_000L) {
+                old.delete()
+            }
         }
     }
 
