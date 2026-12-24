@@ -6,6 +6,8 @@ enum class PixelTool(val label: String) {
     FILL("Fill"),
     LINE("Line"),
     RECT("Rect"),
+    ELLIPSE("Oval"),
+    SELECT("Select"),
     EYEDROPPER("Pick"),
     PAN("Pan")
 }
@@ -53,12 +55,15 @@ data class FrameSummary(
     val id: Long,
     val index: Int,
     val revision: Long,
-    val hasDrawnPixels: Boolean
+    val hasDrawnPixels: Boolean,
+    val durationMs: Int? = null,
+    val bonePoseJson: String = ""
 )
 
 data class OnionSkinState(
     val enabled: Boolean = true,
-    val opacity: Float = 0.28f
+    val opacity: Float = 0.28f,
+    val showNextFrame: Boolean = false
 )
 
 data class GridPoint(val x: Int, val y: Int)
@@ -82,6 +87,35 @@ data class PixelStrokeDiff(
         var result = indices.contentHashCode()
         result = 31 * result + beforeColors.contentHashCode()
         result = 31 * result + afterColors.contentHashCode()
+        return result
+    }
+}
+
+data class TiledPixelDiff(
+    val xs: IntArray,
+    val ys: IntArray,
+    val beforeColors: IntArray,
+    val afterColors: IntArray,
+    val layerId: Long = 1L
+) {
+    val isEmpty: Boolean get() = xs.isEmpty()
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TiledPixelDiff) return false
+        return layerId == other.layerId &&
+            xs.contentEquals(other.xs) &&
+            ys.contentEquals(other.ys) &&
+            beforeColors.contentEquals(other.beforeColors) &&
+            afterColors.contentEquals(other.afterColors)
+    }
+
+    override fun hashCode(): Int {
+        var result = xs.contentHashCode()
+        result = 31 * result + ys.contentHashCode()
+        result = 31 * result + beforeColors.contentHashCode()
+        result = 31 * result + afterColors.contentHashCode()
+        result = 31 * result + layerId.hashCode()
         return result
     }
 }
@@ -138,11 +172,134 @@ object DefaultPalette {
         0xFF5C4033.toInt()
     )
 
-    val canvasPresets: List<Int> = listOf(2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
+    val canvasPresets: List<Int> = listOf(8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024)
 }
 
 object CanvasConstraints {
-    const val MIN_SIZE = 2
-    const val MAX_SIZE = 128
-    const val DEFAULT_SIZE = 16
+    const val MIN_SIZE = 1
+    const val DEFAULT_SIZE = 32
+    /** Threshold above which canvas uses tile-by-tile viewport rendering instead of one flat bitmap */
+    const val TILED_RENDER_THRESHOLD = 1024
 }
+
+enum class CanvasResizeMode(val label: String) {
+    SCALE("Resize"),
+    CROP("Crop / Expand"),
+    BLANK("New Blank")
+}
+
+enum class CropAnchor(val label: String, val xFactor: Float, val yFactor: Float) {
+    TOP_LEFT("Top Left", 0f, 0f),
+    TOP("Top", 0.5f, 0f),
+    TOP_RIGHT("Top Right", 1f, 0f),
+    LEFT("Left", 0f, 0.5f),
+    CENTER("Center", 0.5f, 0.5f),
+    RIGHT("Right", 1f, 0.5f),
+    BOTTOM_LEFT("Bottom Left", 0f, 1f),
+    BOTTOM("Bottom", 0.5f, 1f),
+    BOTTOM_RIGHT("Bottom Right", 1f, 1f)
+}
+
+sealed class MemoryCheckResult {
+    data object Ok : MemoryCheckResult()
+    data class Warning(val estimatedMb: Int, val availableMb: Int, val message: String) : MemoryCheckResult()
+    data class TooLarge(val estimatedMb: Int, val availableMb: Int, val message: String) : MemoryCheckResult()
+}
+
+data class ProjectMeta(
+    val id: String,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val frameCount: Int,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val thumbnailPath: String? = null
+)
+
+// --- Phase 2: Layers, Saved Palettes, Selection & Multiple Reference Images ---
+
+data class LayerMeta(
+    val id: Long,
+    val name: String,
+    val visible: Boolean = true,
+    val locked: Boolean = false,
+    val opacity: Float = 1f,
+    val revision: Long = 0L
+)
+
+data class SavedPalette(
+    val id: String,
+    val name: String,
+    val colors: List<Int>,
+    val builtIn: Boolean = false
+)
+
+data class GridRect(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int
+) {
+    val right: Int get() = x + width
+    val bottom: Int get() = y + height
+    fun contains(px: Int, py: Int): Boolean = px in x until right && py in y until bottom
+}
+
+data class FloatingSelection(
+    val pixels: IntArray,
+    val width: Int,
+    val height: Int,
+    val x: Int,
+    val y: Int,
+    val revision: Long = 0L
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FloatingSelection) return false
+        return width == other.width && height == other.height && x == other.x && y == other.y &&
+            revision == other.revision && pixels.contentEquals(other.pixels)
+    }
+
+    override fun hashCode(): Int {
+        var result = pixels.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + x
+        result = 31 * result + y
+        result = 31 * result + revision.hashCode()
+        return result
+    }
+}
+
+data class SelectionState(
+    val rect: GridRect? = null,
+    val floating: FloatingSelection? = null,
+    val hasClipboard: Boolean = false
+) {
+    val hasSelection: Boolean get() = rect != null || floating != null
+}
+
+data class ReferenceImageItem(
+    val id: String,
+    val name: String,
+    val visible: Boolean = true,
+    val locked: Boolean = false,
+    val opacity: Float = 0.45f,
+    val fitMode: TraceFitMode = TraceFitMode.FIT,
+    val scale: Float = 1f,
+    val offsetXFraction: Float = 0f,
+    val offsetYFraction: Float = 0f,
+    val adjustMode: Boolean = false
+)
+
+enum class ImportPictureTarget(val label: String) {
+    NEW_LAYER("Add as Layer"),
+    REPLACE_CANVAS("Replace Canvas")
+}
+
+data class PendingMainImageImport(
+    val name: String,
+    val originalWidth: Int,
+    val originalHeight: Int
+)

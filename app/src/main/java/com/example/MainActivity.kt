@@ -1,7 +1,7 @@
 package com.example
 
-import android.graphics.Color as AndroidColor
 import android.content.Intent
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -37,11 +37,19 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
 
-                val photoPickerLauncher = rememberLauncherForActivityResult(
+                val referencePickerLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.PickVisualMedia()
                 ) { uri ->
                     if (uri != null) {
-                        viewModel.importTraceImage(uri)
+                        viewModel.addReferenceImage(uri)
+                    }
+                }
+
+                val mainImagePickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickVisualMedia()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.requestImportMainPicture(uri)
                     }
                 }
 
@@ -65,15 +73,29 @@ class MainActivity : ComponentActivity() {
 
                 PixelStudioScreen(
                     uiState = uiState,
-                    pixels = viewModel.pixels,
-                    previousFramePixels = viewModel.previousFramePixels,
-                    framePixelsProvider = viewModel::framePixelsAt,
-                    allFramesSnapshotProvider = viewModel::snapshotAllFrames,
+                    pixelBuffer = viewModel.activePixelBuffer,
+                    previousFrameBuffer = viewModel.previousFrameBuffer,
+                    nextFrameBuffer = viewModel.nextFrameBuffer,
+                    layerBufferProvider = viewModel::layerBufferForActiveFrame,
+                    frameBufferProvider = viewModel::compositeFrameBuffer,
+                    allFramesSnapshotProvider = viewModel::snapshotAllCompositedFrames,
                     snackbarHostState = snackbarHostState,
+                    onCreateProject = viewModel::createNewProject,
+                    onOpenProject = viewModel::openProject,
+                    onSaveProject = { viewModel.saveCurrentProject(showToast = true) },
+                    onRenameProject = viewModel::renameProject,
+                    onDuplicateProject = viewModel::duplicateProject,
+                    onDeleteProject = viewModel::deleteProject,
+                    onTogglePanelsCollapsed = viewModel::togglePanelsCollapsed,
                     onSelectTool = viewModel::selectTool,
+                    onCycleBrushSize = viewModel::cycleBrushSize,
                     onToggleFillRect = viewModel::toggleFillRectangle,
                     onSelectColor = viewModel::selectColor,
                     onAddCustomColor = viewModel::addCustomColorToPalette,
+                    onLoadPalette = viewModel::loadPalette,
+                    onSaveNewPalette = viewModel::saveCurrentAsNewPalette,
+                    onDeletePalette = viewModel::deletePalette,
+                    onRemoveSwatch = viewModel::removeColorFromCurrentPalette,
                     onCycleMirrorMode = viewModel::cycleMirrorMode,
                     onToggleGrid = viewModel::toggleGrid,
                     onSelectBackdrop = viewModel::selectBackdrop,
@@ -81,34 +103,70 @@ class MainActivity : ComponentActivity() {
                     onUndo = viewModel::undo,
                     onRedo = viewModel::redo,
                     onClearCanvas = viewModel::clearCanvas,
-                    onApplyCanvasSize = viewModel::changeCanvasSize,
+                    onApplyCanvasSize = viewModel::applyCanvasSize,
                     onStrokeStart = viewModel::onStrokeStart,
                     onStrokeMove = viewModel::onStrokeMove,
                     onStrokeEnd = viewModel::onStrokeEnd,
                     onStrokeCancel = viewModel::onStrokeCancel,
-                    onSelectFrame = viewModel::selectFrame,
-                    onAddFrame = viewModel::addFrame,
-                    onDuplicateFrame = viewModel::duplicateCurrentFrame,
-                    onDeleteFrame = viewModel::deleteCurrentFrame,
-                    onToggleOnionSkin = viewModel::toggleOnionSkin,
-                    onTogglePlayback = viewModel::togglePlayback,
-                    onCyclePlaybackFps = viewModel::cyclePlaybackFps,
-                    onLaunchPhotoPicker = {
-                        photoPickerLauncher.launch(
+                    onSelectLayer = viewModel::selectLayer,
+                    onAddLayer = { viewModel.addLayer() },
+                    onDuplicateLayer = viewModel::duplicateLayer,
+                    onDeleteLayer = viewModel::deleteLayer,
+                    onMoveLayerUp = viewModel::moveLayerUp,
+                    onMoveLayerDown = viewModel::moveLayerDown,
+                    onMergeLayerDown = viewModel::mergeLayerDown,
+                    onRenameLayer = viewModel::renameLayer,
+                    onToggleLayerVisibility = viewModel::toggleLayerVisibility,
+                    onToggleLayerLock = viewModel::toggleLayerLock,
+                    onLayerOpacityChange = viewModel::setLayerOpacity,
+                    onLaunchMainImagePicker = {
+                        mainImagePickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
                     },
-                    onToggleTraceVisibility = viewModel::toggleTraceVisibility,
-                    onTraceOpacityChange = viewModel::setTraceOpacity,
-                    onTraceScaleChange = viewModel::setTraceScale,
-                    onTraceOffsetChange = viewModel::setTraceOffset,
-                    onTraceFitModeChange = viewModel::setTraceFitMode,
-                    onToggleTraceAdjustMode = viewModel::setTraceAdjustMode,
-                    onAcceptTracePlacement = viewModel::acceptTracePlacement,
-                    onCancelTracePlacement = viewModel::cancelTracePlacement,
-                    onTransformTrace = viewModel::transformTraceLayer,
-                    onResetTraceTransform = viewModel::resetTraceTransform,
-                    onRemoveTraceImage = viewModel::removeTraceImage,
+                    onConfirmImportMainImage = viewModel::confirmImportMainPicture,
+                    onCancelImportMainImage = viewModel::cancelImportMainPicture,
+                    onCopySelection = viewModel::copySelection,
+                    onPasteSelection = viewModel::pasteSelection,
+                    onFlipSelectionH = viewModel::flipSelectionHorizontal,
+                    onFlipSelectionV = viewModel::flipSelectionVertical,
+                    onRotateSelection90 = viewModel::rotateSelection90Cw,
+                    onDeleteSelection = viewModel::deleteSelection,
+                    onApplySelection = viewModel::applyFloatingSelection,
+                    onClearSelection = { viewModel.clearSelection(commitFirst = true) },
+                    onSelectFrame = viewModel::selectFrame,
+                    onGoToPrevFrame = viewModel::goToPreviousFrame,
+                    onGoToNextFrame = viewModel::goToNextFrame,
+                    onAddFrame = viewModel::addFrame,
+                    onDuplicateFrame = viewModel::duplicateCurrentFrame,
+                    onDeleteFrame = viewModel::deleteCurrentFrame,
+                    onMoveFrameLeft = { viewModel.moveFrameLeft() },
+                    onMoveFrameRight = { viewModel.moveFrameRight() },
+                    onSetFrameDuration = viewModel::setFrameDuration,
+                    onToggleOnionSkin = viewModel::toggleOnionSkin,
+                    onSetOnionSkinOpacity = viewModel::setOnionSkinOpacity,
+                    onToggleOnionSkinNextFrame = viewModel::toggleOnionSkinNextFrame,
+                    onTogglePlayback = viewModel::togglePlayback,
+                    onToggleLoopPlayback = viewModel::toggleLoopPlayback,
+                    onSetPlaybackFps = viewModel::setPlaybackFps,
+                    onLaunchReferencePicker = {
+                        referencePickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    onSelectReference = viewModel::selectReference,
+                    onToggleReferenceVisibility = viewModel::toggleReferenceVisibility,
+                    onToggleReferenceLock = viewModel::toggleReferenceLock,
+                    onReferenceOpacityChange = viewModel::setReferenceOpacity,
+                    onReferenceScaleChange = viewModel::setReferenceScale,
+                    onReferenceOffsetChange = viewModel::setReferenceOffset,
+                    onReferenceFitModeChange = viewModel::setReferenceFitMode,
+                    onBeginReferenceAdjust = viewModel::beginReferenceAdjust,
+                    onAcceptReferencePlacement = viewModel::acceptReferencePlacement,
+                    onCancelReferencePlacement = viewModel::cancelReferencePlacement,
+                    onTransformActiveRef = viewModel::transformActiveReference,
+                    onResetReferenceTransform = viewModel::resetReferenceTransform,
+                    onRemoveReference = viewModel::removeReference,
                     onSelectExportLayout = viewModel::setExportLayout,
                     onSelectExportBackground = viewModel::setExportBackground,
                     onSelectExportScale = viewModel::setExportScale,
@@ -117,5 +175,10 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.flushAutosave()
     }
 }

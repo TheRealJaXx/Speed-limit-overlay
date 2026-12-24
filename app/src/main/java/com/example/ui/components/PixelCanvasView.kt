@@ -24,8 +24,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.PathEffect
@@ -42,11 +45,14 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.model.CanvasBackdrop
+import com.example.model.CanvasConstraints
 import com.example.model.GridPoint
 import com.example.model.MirrorMode
 import com.example.model.PixelTool
+import com.example.model.ReferenceImageItem
+import com.example.model.SelectionState
+import com.example.model.TiledPixelBuffer
 import com.example.model.TraceFitMode
-import com.example.model.TraceLayerState
 import com.example.ui.theme.CheckerDarkA
 import com.example.ui.theme.CheckerDarkB
 import com.example.ui.theme.CheckerLightA
@@ -54,6 +60,7 @@ import com.example.ui.theme.CheckerLightB
 import com.example.ui.theme.StudioAmber
 import com.example.ui.theme.StudioCanvasBg
 import com.example.ui.theme.StudioHairline
+import com.example.ui.theme.StudioMint
 import com.example.ui.theme.StudioSky
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -63,20 +70,23 @@ import kotlin.math.roundToInt
 
 @Composable
 fun PixelCanvasView(
-    pixels: IntArray,
+    pixelBuffer: TiledPixelBuffer,
     canvasWidth: Int,
     canvasHeight: Int,
     canvasRevision: Long,
-    onionSkinPixels: IntArray?,
+    onionSkinBuffer: TiledPixelBuffer?,
+    nextFrameOnionBuffer: TiledPixelBuffer? = null,
     onionSkinRevision: Long,
     onionSkinEnabled: Boolean,
+    onionSkinShowNext: Boolean = false,
     onionSkinOpacity: Float,
     selectedTool: PixelTool,
     showGrid: Boolean,
     mirrorMode: MirrorMode,
     backdrop: CanvasBackdrop,
-    traceBitmap: Bitmap?,
-    traceLayer: TraceLayerState,
+    referenceImages: List<ReferenceImageItem>,
+    referenceBitmaps: Map<String, Bitmap>,
+    selection: SelectionState,
     previewPoints: List<GridPoint>,
     previewColor: Int,
     viewResetToken: Int,
@@ -85,7 +95,7 @@ fun PixelCanvasView(
     onStrokeMove: (Int, Int) -> Unit,
     onStrokeEnd: () -> Unit,
     onStrokeCancel: () -> Unit,
-    onTransformTrace: (scaleDelta: Float, oxDeltaFraction: Float, oyDeltaFraction: Float) -> Unit,
+    onTransformActiveRef: (scaleDelta: Float, oxDeltaFraction: Float, oyDeltaFraction: Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -94,6 +104,10 @@ fun PixelCanvasView(
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
 
+    val maxZoom = remember(canvasWidth, canvasHeight) {
+        max(20f, max(canvasWidth, canvasHeight) / 8f).coerceAtMost(240f)
+    }
+
     LaunchedEffect(viewResetToken, canvasWidth, canvasHeight) {
         zoom = 1f
         panX = 0f
@@ -101,46 +115,140 @@ fun PixelCanvasView(
         onZoomChanged(1f)
     }
 
-    // Build crisp ImageBitmap from the isolated drawn pixel buffer whenever canvasRevision updates.
-    val pixelBitmap: ImageBitmap = remember(canvasWidth, canvasHeight, canvasRevision) {
-        val safePixels = if (pixels.size >= canvasWidth * canvasHeight) {
-            pixels
-        } else {
-            IntArray(canvasWidth * canvasHeight)
+    val useTiledRender = canvasWidth > CanvasConstraints.TILED_RENDER_THRESHOLD ||
+        canvasHeight > CanvasConstraints.TILED_RENDER_THRESHOLD
+
+    // Small/medium canvases use a single crisp ImageBitmap; huge canvases render occupied 64x64 tiles directly!
+    val flatPixelBitmap: ImageBitmap? = remember(canvasWidth, canvasHeight, canvasRevision, useTiledRender) {
+        if (useTiledRender) return@remember null
+        runCatching {
+            val safePixels = if (pixelBuffer.width == canvasWidth && pixelBuffer.height == canvasHeight) {
+                pixelBuffer.toFlatIntArray()
+            } else {
+                IntArray(canvasWidth * canvasHeight)
+            }
+            Bitmap.createBitmap(safePixels, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }.getOrNull()
+    }
+
+    val tileBitmaps: Map<Long, ImageBitmap> = remember(canvasWidth, canvasHeight, canvasRevision, useTiledRender) {
+        if (!useTiledRender) return@remember emptyMap()
+        val map = HashMap<Long, ImageBitmap>(pixelBuffer.allocatedTileCount)
+        pixelBuffer.forEachOccupiedTile { tx, ty, tilePixels ->
+            val key = TiledPixelBuffer.tileKey(tx, ty)
+            runCatching {
+                map[key] = Bitmap.createBitmap(
+                    tilePixels,
+                    TiledPixelBuffer.TILE_SIZE,
+                    TiledPixelBuffer.TILE_SIZE,
+                    Bitmap.Config.ARGB_8888
+                ).asImageBitmap()
+            }
         }
-        Bitmap.createBitmap(safePixels, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
-            .asImageBitmap()
+        map
     }
 
-    // Previous frame ghost (onion skin) — strictly display-only reference behind the active frame.
-    val onionSkinBitmap: ImageBitmap? = remember(canvasWidth, canvasHeight, onionSkinRevision, onionSkinPixels != null) {
-        val ghost = onionSkinPixels ?: return@remember null
-        if (ghost.size < canvasWidth * canvasHeight) return@remember null
-        Bitmap.createBitmap(ghost, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
-            .asImageBitmap()
+    val flatOnionBitmap: ImageBitmap? = remember(
+        canvasWidth, canvasHeight, onionSkinRevision, onionSkinBuffer != null, useTiledRender
+    ) {
+        val ghost = onionSkinBuffer ?: return@remember null
+        if (useTiledRender) return@remember null
+        if (ghost.width != canvasWidth || ghost.height != canvasHeight) return@remember null
+        runCatching {
+            Bitmap.createBitmap(ghost.toFlatIntArray(), canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+                .asImageBitmap()
+        }.getOrNull()
     }
 
-    val traceImageBitmap: ImageBitmap? = remember(traceBitmap) {
-        traceBitmap?.asImageBitmap()
+    val onionTileBitmaps: Map<Long, ImageBitmap> = remember(
+        canvasWidth, canvasHeight, onionSkinRevision, onionSkinBuffer != null, useTiledRender
+    ) {
+        val ghost = onionSkinBuffer ?: return@remember emptyMap()
+        if (!useTiledRender) return@remember emptyMap()
+        val map = HashMap<Long, ImageBitmap>(ghost.allocatedTileCount)
+        ghost.forEachOccupiedTile { tx, ty, tilePixels ->
+            val key = TiledPixelBuffer.tileKey(tx, ty)
+            runCatching {
+                map[key] = Bitmap.createBitmap(
+                    tilePixels,
+                    TiledPixelBuffer.TILE_SIZE,
+                    TiledPixelBuffer.TILE_SIZE,
+                    Bitmap.Config.ARGB_8888
+                ).asImageBitmap()
+            }
+        }
+        map
+    }
+
+    val flatNextOnionBitmap: ImageBitmap? = remember(
+        canvasWidth, canvasHeight, onionSkinRevision, nextFrameOnionBuffer != null, onionSkinShowNext, useTiledRender
+    ) {
+        if (!onionSkinShowNext) return@remember null
+        val ghost = nextFrameOnionBuffer ?: return@remember null
+        if (useTiledRender) return@remember null
+        if (ghost.width != canvasWidth || ghost.height != canvasHeight) return@remember null
+        runCatching {
+            Bitmap.createBitmap(ghost.toFlatIntArray(), canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+                .asImageBitmap()
+        }.getOrNull()
+    }
+
+    val nextOnionTileBitmaps: Map<Long, ImageBitmap> = remember(
+        canvasWidth, canvasHeight, onionSkinRevision, nextFrameOnionBuffer != null, onionSkinShowNext, useTiledRender
+    ) {
+        if (!onionSkinShowNext) return@remember emptyMap()
+        val ghost = nextFrameOnionBuffer ?: return@remember emptyMap()
+        if (!useTiledRender) return@remember emptyMap()
+        val map = HashMap<Long, ImageBitmap>(ghost.allocatedTileCount)
+        ghost.forEachOccupiedTile { tx, ty, tilePixels ->
+            val key = TiledPixelBuffer.tileKey(tx, ty)
+            runCatching {
+                map[key] = Bitmap.createBitmap(
+                    tilePixels,
+                    TiledPixelBuffer.TILE_SIZE,
+                    TiledPixelBuffer.TILE_SIZE,
+                    Bitmap.Config.ARGB_8888
+                ).asImageBitmap()
+            }
+        }
+        map
+    }
+
+    val nextGhostTint = remember { ColorFilter.tint(StudioSky, BlendMode.SrcIn) }
+
+    val refImageBitmaps: Map<String, ImageBitmap> = remember(referenceBitmaps) {
+        referenceBitmaps.mapValues { (_, bmp) -> bmp.asImageBitmap() }
+    }
+
+    val floatingBitmap: ImageBitmap? = remember(selection.floating?.revision) {
+        val fl = selection.floating ?: return@remember null
+        runCatching {
+            Bitmap.createBitmap(fl.pixels, fl.width, fl.height, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }.getOrNull()
+    }
+
+    val adjustingRef = remember(referenceImages) {
+        referenceImages.firstOrNull { it.adjustMode && !it.locked }
     }
 
     val latestTool by rememberUpdatedState(selectedTool)
-    val latestTraceAdjust by rememberUpdatedState(traceLayer.adjustMode && traceLayer.hasImage)
+    val latestTraceAdjust by rememberUpdatedState(adjustingRef != null)
     val latestOnStart by rememberUpdatedState(onStrokeStart)
     val latestOnMove by rememberUpdatedState(onStrokeMove)
     val latestOnEnd by rememberUpdatedState(onStrokeEnd)
     val latestOnCancel by rememberUpdatedState(onStrokeCancel)
-    val latestOnTransformTrace by rememberUpdatedState(onTransformTrace)
+    val latestOnTransformTrace by rememberUpdatedState(onTransformActiveRef)
     val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
     val latestWidth by rememberUpdatedState(canvasWidth)
     val latestHeight by rememberUpdatedState(canvasHeight)
+    val latestMaxZoom by rememberUpdatedState(maxZoom)
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(StudioCanvasBg)
             .semantics {
-                contentDescription = "Pixel art drawing canvas ${canvasWidth} by $canvasHeight"
+                contentDescription = "Pixel art drawing canvas $canvasWidth by $canvasHeight"
             }
             .testTag("pixel_canvas"),
         contentAlignment = Alignment.Center
@@ -225,13 +333,13 @@ fun PixelCanvasView(
                                     val dh = max(latestBaseDrawH * zoom, 1f)
                                     latestOnTransformTrace(zoomChange, panChange.x / dw, panChange.y / dh)
                                 } else {
-                                    val newZoom = (zoom * zoomChange).coerceIn(0.6f, 20f)
+                                    val newZoom = (zoom * zoomChange).coerceIn(0.4f, latestMaxZoom)
                                     val effectiveRatio = newZoom / zoom
                                     zoom = newZoom
                                     panX = (panX * effectiveRatio + panChange.x)
-                                        .coerceIn(-viewportW * 0.9f * zoom, viewportW * 0.9f * zoom)
+                                        .coerceIn(-viewportW * 1.1f * zoom, viewportW * 1.1f * zoom)
                                     panY = (panY * effectiveRatio + panChange.y)
-                                        .coerceIn(-viewportH * 0.9f * zoom, viewportH * 0.9f * zoom)
+                                        .coerceIn(-viewportH * 1.1f * zoom, viewportH * 1.1f * zoom)
                                     latestOnZoomChanged(zoom)
                                 }
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
@@ -249,9 +357,9 @@ fun PixelCanvasView(
                                 } else if (latestTool == PixelTool.PAN) {
                                     val delta = pointer.position - prevSinglePos
                                     panX = (panX + delta.x)
-                                        .coerceIn(-viewportW * 0.9f * zoom, viewportW * 0.9f * zoom)
+                                        .coerceIn(-viewportW * 1.1f * zoom, viewportW * 1.1f * zoom)
                                     panY = (panY + delta.y)
-                                        .coerceIn(-viewportH * 0.9f * zoom, viewportH * 0.9f * zoom)
+                                        .coerceIn(-viewportH * 1.1f * zoom, viewportH * 1.1f * zoom)
                                     prevSinglePos = pointer.position
                                     pointer.consume()
                                 } else if (drawingStarted) {
@@ -285,13 +393,13 @@ fun PixelCanvasView(
                 val top = originY
                 val drawW = currentDrawW
                 val drawH = currentDrawH
-                val frameBorderColor = if (traceLayer.adjustMode && traceLayer.hasImage) StudioAmber else StudioHairline
+                val isAdjustingAnyRef = adjustingRef != null
+                val frameBorderColor = if (isAdjustingAnyRef) StudioAmber else StudioHairline
 
-                // Precompute trace image bounds if available so adjust mode can show overflow + frame
-                val traceRect = if (traceLayer.hasImage && traceLayer.visible && traceImageBitmap != null && traceLayer.opacity > 0f) {
-                    val imgW = traceImageBitmap.width.toFloat().coerceAtLeast(1f)
-                    val imgH = traceImageBitmap.height.toFloat().coerceAtLeast(1f)
-                    val (fitW, fitH) = when (traceLayer.fitMode) {
+                fun computeRefRect(ref: ReferenceImageItem, bmp: ImageBitmap): Rect {
+                    val imgW = bmp.width.toFloat().coerceAtLeast(1f)
+                    val imgH = bmp.height.toFloat().coerceAtLeast(1f)
+                    val (fitW, fitH) = when (ref.fitMode) {
                         TraceFitMode.FIT -> {
                             val s = min(drawW / imgW, drawH / imgH)
                             (imgW * s) to (imgH * s)
@@ -302,24 +410,28 @@ fun PixelCanvasView(
                         }
                         TraceFitMode.STRETCH -> drawW to drawH
                     }
-                    val scaledW = fitW * traceLayer.scale
-                    val scaledH = fitH * traceLayer.scale
-                    val imgLeft = left + (drawW - scaledW) * 0.5f + traceLayer.offsetXFraction * drawW
-                    val imgTop = top + (drawH - scaledH) * 0.5f + traceLayer.offsetYFraction * drawH
-                    androidx.compose.ui.geometry.Rect(imgLeft, imgTop, imgLeft + scaledW, imgTop + scaledH)
-                } else {
-                    null
+                    val scaledW = fitW * ref.scale
+                    val scaledH = fitH * ref.scale
+                    val imgLeft = left + (drawW - scaledW) * 0.5f + ref.offsetXFraction * drawW
+                    val imgTop = top + (drawH - scaledH) * 0.5f + ref.offsetYFraction * drawH
+                    return Rect(imgLeft, imgTop, imgLeft + scaledW, imgTop + scaledH)
                 }
 
-                // While placing/resizing, faintly reveal the full reference image outside canvas edges
-                if (traceLayer.adjustMode && traceRect != null && traceImageBitmap != null) {
-                    drawImage(
-                        image = traceImageBitmap,
-                        dstOffset = IntOffset(traceRect.left.roundToInt(), traceRect.top.roundToInt()),
-                        dstSize = IntSize(traceRect.width.roundToInt().coerceAtLeast(1), traceRect.height.roundToInt().coerceAtLeast(1)),
-                        alpha = (traceLayer.opacity * 0.32f).coerceIn(0.06f, 0.32f),
-                        filterQuality = FilterQuality.Medium
-                    )
+                val adjustingRect = adjustingRef?.let { ref ->
+                    refImageBitmaps[ref.id]?.let { bmp -> computeRefRect(ref, bmp) }
+                }
+
+                if (adjustingRef != null && adjustingRect != null) {
+                    val bmp = refImageBitmaps[adjustingRef.id]
+                    if (bmp != null) {
+                        drawImage(
+                            image = bmp,
+                            dstOffset = IntOffset(adjustingRect.left.roundToInt(), adjustingRect.top.roundToInt()),
+                            dstSize = IntSize(adjustingRect.width.roundToInt().coerceAtLeast(1), adjustingRect.height.roundToInt().coerceAtLeast(1)),
+                            alpha = (adjustingRef.opacity * 0.32f).coerceIn(0.06f, 0.32f),
+                            filterQuality = FilterQuality.Medium
+                        )
+                    }
                 }
 
                 // Soft outer drop border
@@ -329,71 +441,164 @@ fun PixelCanvasView(
                     size = Size(drawW + 4f, drawH + 4f)
                 )
 
+                val visLeft = max(left, 0f)
+                val visTop = max(top, 0f)
+                val visRight = min(left + drawW, size.width)
+                val visBottom = min(top + drawH, size.height)
+
                 clipRect(left = left, top = top, right = left + drawW, bottom = top + drawH) {
-                    // 1. Display-only backdrop (checkerboard or solid preview)
+                    // 1. Display-only backdrop clipped to visible region for huge zoomed canvases
                     when (backdrop) {
-                        CanvasBackdrop.SOLID_WHITE -> {
-                            drawRect(Color.White, Offset(left, top), Size(drawW, drawH))
-                        }
-                        CanvasBackdrop.SOLID_BLACK -> {
-                            drawRect(Color.Black, Offset(left, top), Size(drawW, drawH))
-                        }
+                        CanvasBackdrop.SOLID_WHITE -> drawRect(Color.White, Offset(left, top), Size(drawW, drawH))
+                        CanvasBackdrop.SOLID_BLACK -> drawRect(Color.Black, Offset(left, top), Size(drawW, drawH))
                         CanvasBackdrop.CHECKER_DARK, CanvasBackdrop.CHECKER_LIGHT -> {
                             val colA = if (backdrop == CanvasBackdrop.CHECKER_DARK) CheckerDarkA else CheckerLightA
                             val colB = if (backdrop == CanvasBackdrop.CHECKER_DARK) CheckerDarkB else CheckerLightB
-                            // Keep checkerboard tiles visually comfortable even on 128x128 grids
-                            val subCheckSize = max(cellSize, 10.dp.toPx())
-                            val cols = ceil(drawW / subCheckSize).toInt().coerceAtMost(260)
-                            val rows = ceil(drawH / subCheckSize).toInt().coerceAtMost(260)
-                            for (ry in 0 until rows) {
-                                val py = top + ry * subCheckSize
-                                for (rx in 0 until cols) {
-                                    val px = left + rx * subCheckSize
-                                    drawRect(
-                                        color = if ((rx + ry) % 2 == 0) colA else colB,
-                                        topLeft = Offset(px, py),
-                                        size = Size(subCheckSize + 0.5f, subCheckSize + 0.5f)
-                                    )
+                            val subCheckSize = max(cellSize, 12.dp.toPx())
+                            val cStart = floor((visLeft - left) / subCheckSize).toInt().coerceAtLeast(0)
+                            val cEnd = ceil((visRight - left) / subCheckSize).toInt().coerceAtLeast(cStart)
+                            val rStart = floor((visTop - top) / subCheckSize).toInt().coerceAtLeast(0)
+                            val rEnd = ceil((visBottom - top) / subCheckSize).toInt().coerceAtLeast(rStart)
+                            // Guard loop size on extreme zoom-out
+                            if ((cEnd - cStart) * (rEnd - rStart) <= 8_000) {
+                                for (ry in rStart until rEnd) {
+                                    val py = top + ry * subCheckSize
+                                    for (rx in cStart until cEnd) {
+                                        val px = left + rx * subCheckSize
+                                        drawRect(
+                                            color = if ((rx + ry) % 2 == 0) colA else colB,
+                                            topLeft = Offset(px, py),
+                                            size = Size(subCheckSize + 0.5f, subCheckSize + 0.5f)
+                                        )
+                                    }
                                 }
+                            } else {
+                                drawRect(colA, Offset(left, top), Size(drawW, drawH))
                             }
                         }
                     }
 
-                    // 2. Trace Reference Image Layer (STRICTLY BELOW drawn pixels, never exported)
-                    if (traceRect != null && traceImageBitmap != null) {
+                    // 2. All visible Reference Images (STRICTLY BELOW drawn pixels, never exported)
+                    for (ref in referenceImages) {
+                        if (!ref.visible || ref.opacity <= 0f) continue
+                        val bmp = refImageBitmaps[ref.id] ?: continue
+                        val rect = computeRefRect(ref, bmp)
                         drawImage(
-                            image = traceImageBitmap,
-                            dstOffset = IntOffset(traceRect.left.roundToInt(), traceRect.top.roundToInt()),
-                            dstSize = IntSize(traceRect.width.roundToInt().coerceAtLeast(1), traceRect.height.roundToInt().coerceAtLeast(1)),
-                            alpha = traceLayer.opacity,
+                            image = bmp,
+                            dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+                            dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
+                            alpha = ref.opacity,
                             filterQuality = FilterQuality.Medium
                         )
                     }
 
-                    // 2b. Previous Frame Ghost (Onion Skin) — strictly reference, never exported
-                    if (onionSkinEnabled && onionSkinBitmap != null && onionSkinOpacity > 0f) {
+                    // 2b. Onion Skin Previous Frame Ghost
+                    if (onionSkinEnabled && onionSkinOpacity > 0f) {
+                        if (flatOnionBitmap != null) {
+                            drawImage(
+                                image = flatOnionBitmap,
+                                srcOffset = IntOffset.Zero,
+                                srcSize = IntSize(canvasWidth, canvasHeight),
+                                dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                                dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
+                                alpha = onionSkinOpacity,
+                                filterQuality = FilterQuality.None
+                            )
+                        } else if (onionTileBitmaps.isNotEmpty()) {
+                            drawVisibleTiles(
+                                tiles = onionTileBitmaps,
+                                canvasWidth = canvasWidth,
+                                canvasHeight = canvasHeight,
+                                left = left,
+                                top = top,
+                                cellSize = cellSize,
+                                visLeft = visLeft,
+                                visTop = visTop,
+                                visRight = visRight,
+                                visBottom = visBottom,
+                                alpha = onionSkinOpacity
+                            )
+                        }
+
+                        // 2c. Optional Next Frame Ghost (tinted sky-blue)
+                        if (onionSkinShowNext) {
+                            val nextAlpha = (onionSkinOpacity * 0.65f).coerceIn(0.05f, 0.7f)
+                            if (flatNextOnionBitmap != null) {
+                                drawImage(
+                                    image = flatNextOnionBitmap,
+                                    srcOffset = IntOffset.Zero,
+                                    srcSize = IntSize(canvasWidth, canvasHeight),
+                                    dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                                    dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
+                                    alpha = nextAlpha,
+                                    filterQuality = FilterQuality.None,
+                                    colorFilter = nextGhostTint
+                                )
+                            } else if (nextOnionTileBitmaps.isNotEmpty()) {
+                                drawVisibleTiles(
+                                    tiles = nextOnionTileBitmaps,
+                                    canvasWidth = canvasWidth,
+                                    canvasHeight = canvasHeight,
+                                    left = left,
+                                    top = top,
+                                    cellSize = cellSize,
+                                    visLeft = visLeft,
+                                    visTop = visTop,
+                                    visRight = visRight,
+                                    visBottom = visBottom,
+                                    alpha = nextAlpha,
+                                    colorFilter = nextGhostTint
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Isolated User-Drawn Pixel Layer (nearest-neighbor razor sharp)
+                    if (flatPixelBitmap != null) {
                         drawImage(
-                            image = onionSkinBitmap,
+                            image = flatPixelBitmap,
                             srcOffset = IntOffset.Zero,
                             srcSize = IntSize(canvasWidth, canvasHeight),
                             dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
                             dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
-                            alpha = onionSkinOpacity,
+                            filterQuality = FilterQuality.None
+                        )
+                    } else if (tileBitmaps.isNotEmpty()) {
+                        drawVisibleTiles(
+                            tiles = tileBitmaps,
+                            canvasWidth = canvasWidth,
+                            canvasHeight = canvasHeight,
+                            left = left,
+                            top = top,
+                            cellSize = cellSize,
+                            visLeft = visLeft,
+                            visTop = visTop,
+                            visRight = visRight,
+                            visBottom = visBottom,
+                            alpha = 1f
+                        )
+                    }
+
+                    // 4. Floating Selection pixels (drag/copy/paste/flip/rotate)
+                    val fl = selection.floating
+                    if (fl != null && floatingBitmap != null) {
+                        drawImage(
+                            image = floatingBitmap,
+                            srcOffset = IntOffset.Zero,
+                            srcSize = IntSize(fl.width, fl.height),
+                            dstOffset = IntOffset(
+                                (left + fl.x * cellSize).roundToInt(),
+                                (top + fl.y * cellSize).roundToInt()
+                            ),
+                            dstSize = IntSize(
+                                (fl.width * cellSize).roundToInt().coerceAtLeast(1),
+                                (fl.height * cellSize).roundToInt().coerceAtLeast(1)
+                            ),
                             filterQuality = FilterQuality.None
                         )
                     }
 
-                    // 3. Isolated User-Drawn Pixel Layer (nearest-neighbor razor sharp)
-                    drawImage(
-                        image = pixelBitmap,
-                        srcOffset = IntOffset.Zero,
-                        srcSize = IntSize(canvasWidth, canvasHeight),
-                        dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
-                        dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
-                        filterQuality = FilterQuality.None
-                    )
-
-                    // 4. Live shape preview (Line / Rectangle)
+                    // 4b. Live shape preview (Line / Rect / Oval)
                     if (previewPoints.isNotEmpty()) {
                         val pColor = Color(previewColor).copy(alpha = 0.85f)
                         for (pt in previewPoints) {
@@ -405,13 +610,36 @@ fun PixelCanvasView(
                         }
                     }
 
-                    // 5. Pixel Grid Lines (adaptive alpha so 128x128 remains legible)
-                    if (showGrid && cellSize >= 3.2f) {
+                    // 4c. Dashed selection marquee box
+                    val selRect = selection.rect
+                    if (selRect != null) {
+                        val sx = left + selRect.x * cellSize
+                        val sy = top + selRect.y * cellSize
+                        val sw = selRect.width * cellSize
+                        val sh = selRect.height * cellSize
+                        drawRect(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            topLeft = Offset(sx, sy),
+                            size = Size(sw, sh),
+                            style = Stroke(width = 3f)
+                        )
+                        drawRect(
+                            color = StudioSky,
+                            topLeft = Offset(sx, sy),
+                            size = Size(sw, sh),
+                            style = Stroke(
+                                width = 2f,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                            )
+                        )
+                    }
+
+                    // 5. Pixel Grid Lines (viewport-culled so 1024+ canvases stay blazingly fast)
+                    if (showGrid && cellSize >= 4f && visRight > visLeft && visBottom > visTop) {
                         val gridAlpha = when {
                             cellSize >= 18f -> 0.28f
                             cellSize >= 10f -> 0.20f
-                            cellSize >= 6f -> 0.14f
-                            else -> 0.08f
+                            else -> 0.13f
                         }
                         val gridColor = if (backdrop == CanvasBackdrop.CHECKER_LIGHT || backdrop == CanvasBackdrop.SOLID_WHITE) {
                             Color.Black.copy(alpha = gridAlpha)
@@ -419,13 +647,18 @@ fun PixelCanvasView(
                             Color.White.copy(alpha = gridAlpha)
                         }
                         val strokeW = if (cellSize >= 16f) 1f else 0.7f
-                        for (x in 1 until canvasWidth) {
+                        val startX = floor((visLeft - left) / cellSize).toInt().coerceAtLeast(1)
+                        val endX = ceil((visRight - left) / cellSize).toInt().coerceAtMost(canvasWidth - 1)
+                        val startY = floor((visTop - top) / cellSize).toInt().coerceAtLeast(1)
+                        val endY = ceil((visBottom - top) / cellSize).toInt().coerceAtMost(canvasHeight - 1)
+
+                        for (x in startX..endX) {
                             val px = left + x * cellSize
-                            drawLine(gridColor, Offset(px, top), Offset(px, top + drawH), strokeWidth = strokeW)
+                            drawLine(gridColor, Offset(px, visTop), Offset(px, visBottom), strokeWidth = strokeW)
                         }
-                        for (y in 1 until canvasHeight) {
+                        for (y in startY..endY) {
                             val py = top + y * cellSize
-                            drawLine(gridColor, Offset(left, py), Offset(left + drawW, py), strokeWidth = strokeW)
+                            drawLine(gridColor, Offset(visLeft, py), Offset(visRight, py), strokeWidth = strokeW)
                         }
                     }
 
@@ -464,12 +697,12 @@ fun PixelCanvasView(
                     }
                 }
 
-                // Dashed transform guide around the full trace image when positioning/resizing
-                if (traceLayer.adjustMode && traceRect != null) {
+                // Dashed transform guide around adjusting reference image
+                if (adjustingRef != null && adjustingRect != null) {
                     drawRect(
                         color = StudioAmber.copy(alpha = 0.9f),
-                        topLeft = Offset(traceRect.left, traceRect.top),
-                        size = Size(traceRect.width, traceRect.height),
+                        topLeft = Offset(adjustingRect.left, adjustingRect.top),
+                        size = Size(adjustingRect.width, adjustingRect.height),
                         style = Stroke(
                             width = 2.5f,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
@@ -482,10 +715,59 @@ fun PixelCanvasView(
                     color = frameBorderColor,
                     topLeft = Offset(left, top),
                     size = Size(drawW, drawH),
-                    style = Stroke(width = if (traceLayer.adjustMode && traceLayer.hasImage) 3f else 2f)
+                    style = Stroke(width = if (isAdjustingAnyRef) 3f else 2f)
                 )
             }
         }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVisibleTiles(
+    tiles: Map<Long, ImageBitmap>,
+    canvasWidth: Int,
+    canvasHeight: Int,
+    left: Float,
+    top: Float,
+    cellSize: Float,
+    visLeft: Float,
+    visTop: Float,
+    visRight: Float,
+    visBottom: Float,
+    alpha: Float,
+    colorFilter: ColorFilter? = null
+) {
+    val tileSize = TiledPixelBuffer.TILE_SIZE
+    val tileScreenSize = tileSize * cellSize
+    if (tileScreenSize <= 0f) return
+    val txStart = floor((visLeft - left) / tileScreenSize).toInt().coerceAtLeast(0)
+    val txEnd = ceil((visRight - left) / tileScreenSize).toInt().coerceAtLeast(txStart)
+    val tyStart = floor((visTop - top) / tileScreenSize).toInt().coerceAtLeast(0)
+    val tyEnd = ceil((visBottom - top) / tileScreenSize).toInt().coerceAtLeast(tyStart)
+
+    for ((key, bmp) in tiles) {
+        val tx = (key ushr 32).toInt()
+        val ty = (key and 0xFFFFFFFFL).toInt()
+        if (tx !in txStart..txEnd || ty !in tyStart..tyEnd) continue
+        val baseX = tx * tileSize
+        val baseY = ty * tileSize
+        val copyW = min(tileSize, canvasWidth - baseX)
+        val copyH = min(tileSize, canvasHeight - baseY)
+        if (copyW <= 0 || copyH <= 0) continue
+
+        val dstX = left + baseX * cellSize
+        val dstY = top + baseY * cellSize
+        val dstW = copyW * cellSize
+        val dstH = copyH * cellSize
+        drawImage(
+            image = bmp,
+            srcOffset = IntOffset.Zero,
+            srcSize = IntSize(copyW, copyH),
+            dstOffset = IntOffset(dstX.roundToInt(), dstY.roundToInt()),
+            dstSize = IntSize(dstW.roundToInt().coerceAtLeast(1), dstH.roundToInt().coerceAtLeast(1)),
+            alpha = alpha,
+            filterQuality = FilterQuality.None,
+            colorFilter = colorFilter
+        )
     }
 }
 

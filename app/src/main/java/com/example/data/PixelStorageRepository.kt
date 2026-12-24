@@ -104,9 +104,9 @@ class PixelStorageRepository(private val context: Context) {
                         val h = input.readInt()
                         val activeIdx = input.readInt()
                         val frameCount = input.readInt()
-                        if (w !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
-                            h !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
-                            frameCount !in 1..64
+                        if (w < CanvasConstraints.MIN_SIZE ||
+                            h < CanvasConstraints.MIN_SIZE ||
+                            frameCount !in 1..256
                         ) {
                             return@withContext null
                         }
@@ -131,8 +131,8 @@ class PixelStorageRepository(private val context: Context) {
                         val w = input.readInt()
                         val h = input.readInt()
                         val count = input.readInt()
-                        if (w !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
-                            h !in CanvasConstraints.MIN_SIZE..CanvasConstraints.MAX_SIZE ||
+                        if (w < CanvasConstraints.MIN_SIZE ||
+                            h < CanvasConstraints.MIN_SIZE ||
                             count != w * h
                         ) {
                             return@withContext null
@@ -172,6 +172,53 @@ class PixelStorageRepository(private val context: Context) {
                 decodeDownsampledBitmapLegacy(uri, MAX_TRACE_DIMENSION)
             }
         }.getOrNull()
+    }
+
+    /**
+     * Decodes a picture at its original dimensions for editing as pixel art (keeping exact pixels
+     * whenever memory allows). Returns Pair(bitmap, wasDownsampledByMemoryGuard).
+     */
+    suspend fun decodeMainPictureBitmap(uri: Uri): Pair<Bitmap, Boolean>? = withContext(Dispatchers.IO) {
+        runCatching {
+            var downsampled = false
+            val maxSafeDim = 2048
+            val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    val maxDim = max(info.size.width, info.size.height)
+                    if (maxDim > maxSafeDim) {
+                        downsampled = true
+                        val ratio = maxSafeDim.toFloat() / maxDim
+                        decoder.setTargetSize(
+                            (info.size.width * ratio).roundToInt().coerceAtLeast(1),
+                            (info.size.height * ratio).roundToInt().coerceAtLeast(1)
+                        )
+                    }
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = false
+                }
+            } else {
+                decodeDownsampledBitmapLegacy(uri, maxSafeDim)
+            }
+            bitmap?.let { it to downsampled }
+        }.getOrNull()
+    }
+
+    suspend fun queryImageDisplayName(uri: Uri, fallback: String): String = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val raw = cursor.getString(idx)
+                        if (!raw.isNullOrBlank()) {
+                            return@withContext raw.substringBeforeLast('.').take(28)
+                        }
+                    }
+                }
+            }
+            fallback
+        }.getOrDefault(fallback)
     }
 
     suspend fun saveTraceBitmap(bitmap: Bitmap) = withContext(Dispatchers.IO) {
@@ -429,6 +476,190 @@ class PixelStorageRepository(private val context: Context) {
                 "${context.packageName}.fileprovider",
                 outFile
             )
+            ExportResult.ReadyToShare(uri = uri, fileName = fileName, outputWidth = outW, outputHeight = outH)
+        } catch (e: Exception) {
+            ExportResult.Failure(e.localizedMessage ?: "Could not prepare share file.")
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    fun renderCleanExportBitmapTiled(
+        frames: List<com.example.model.TiledPixelBuffer>,
+        activeFrameIndex: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+        layout: ExportLayout,
+        background: ExportBackground,
+        scalePreset: ExportScalePreset
+    ): Bitmap {
+        val bgArgb: Int? = when (background) {
+            ExportBackground.TRANSPARENT -> null
+            ExportBackground.WHITE -> 0xFFFFFFFF.toInt()
+            ExportBackground.BLACK -> 0xFF000000.toInt()
+        }
+
+        val isSheet = layout == ExportLayout.SPRITE_SHEET && frames.size > 1
+        val rawW = if (isSheet) frameWidth * frames.size else frameWidth
+        val rawH = frameHeight
+
+        val desiredFactor = when (scalePreset) {
+            ExportScalePreset.X1 -> 1
+            ExportScalePreset.X4 -> 4
+            ExportScalePreset.X8 -> 8
+            ExportScalePreset.X16 -> 16
+            ExportScalePreset.AUTO_1024 -> PixelEngine.computeExportFactor(frameWidth, frameHeight, null)
+        }
+        val maxAllowedFactor = (MAX_EXPORT_WIDTH_PX / rawW.coerceAtLeast(1)).coerceAtLeast(1)
+        val factor = desiredFactor.coerceAtMost(maxAllowedFactor)
+
+        val outW = rawW * factor
+        val outH = rawH * factor
+        val outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBitmap)
+        if (bgArgb != null) {
+            canvas.drawColor(bgArgb)
+        }
+
+        val paint = Paint().apply {
+            isFilterBitmap = false
+            isAntiAlias = false
+            isDither = false
+        }
+
+        val framesToDraw = if (isSheet) {
+            frames
+        } else {
+            listOf(frames.getOrElse(activeFrameIndex.coerceIn(0, (frames.size - 1).coerceAtLeast(0))) {
+                com.example.model.TiledPixelBuffer(frameWidth, frameHeight)
+            })
+        }
+
+        val tileSize = com.example.model.TiledPixelBuffer.TILE_SIZE
+        framesToDraw.forEachIndexed { frameIdx, frame ->
+            val frameOffsetX = frameIdx * frameWidth
+            frame.forEachOccupiedTile { tx, ty, tilePixels ->
+                val baseX = tx * tileSize
+                val baseY = ty * tileSize
+                val copyW = kotlin.math.min(tileSize, frameWidth - baseX)
+                val copyH = kotlin.math.min(tileSize, frameHeight - baseY)
+                if (copyW <= 0 || copyH <= 0) return@forEachOccupiedTile
+                val tileBmp = Bitmap.createBitmap(tilePixels, tileSize, tileSize, Bitmap.Config.ARGB_8888)
+                val dstLeft = (frameOffsetX + baseX) * factor
+                val dstTop = baseY * factor
+                val dstRight = (frameOffsetX + baseX + copyW) * factor
+                val dstBottom = (baseY + copyH) * factor
+                canvas.drawBitmap(
+                    tileBmp,
+                    Rect(0, 0, copyW, copyH),
+                    Rect(dstLeft, dstTop, dstRight, dstBottom),
+                    paint
+                )
+                tileBmp.recycle()
+            }
+        }
+        return outBitmap
+    }
+
+    suspend fun saveExportTiledToGallery(
+        frames: List<com.example.model.TiledPixelBuffer>,
+        activeFrameIndex: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+        layout: ExportLayout,
+        background: ExportBackground,
+        scalePreset: ExportScalePreset
+    ): ExportResult = withContext(Dispatchers.IO) {
+        val bitmap = try {
+            renderCleanExportBitmapTiled(frames, activeFrameIndex, frameWidth, frameHeight, layout, background, scalePreset)
+        } catch (_: OutOfMemoryError) {
+            return@withContext ExportResult.Failure("Not enough memory to export at this size. Try 1× Exact scale or a smaller canvas.")
+        } catch (e: Exception) {
+            return@withContext ExportResult.Failure("Could not render image: ${e.localizedMessage}")
+        }
+
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
+            "pixtrace_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}.png"
+        } else {
+            "pixtrace_${frameWidth}x${frameHeight}_${timestamp}.png"
+        }
+        val outW = bitmap.width
+        val outH = bitmap.height
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PixTrace")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return@withContext ExportResult.Failure("Could not create image in Photos.")
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        resolver.delete(itemUri, null, null)
+                        return@withContext ExportResult.Failure("Failed to encode PNG.")
+                    }
+                } ?: run {
+                    resolver.delete(itemUri, null, null)
+                    return@withContext ExportResult.Failure("Could not open Photos output stream.")
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+                ExportResult.SavedToGallery(fileName = fileName, outputWidth = outW, outputHeight = outH)
+            } else {
+                val outFile = File(exportCacheDir, fileName)
+                FileOutputStream(outFile).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                ExportResult.ReadyToShare(uri = shareUri, fileName = fileName, outputWidth = outW, outputHeight = outH)
+            }
+        } catch (e: Exception) {
+            ExportResult.Failure(e.localizedMessage ?: "Export failed")
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    suspend fun prepareShareTiledPng(
+        frames: List<com.example.model.TiledPixelBuffer>,
+        activeFrameIndex: Int,
+        frameWidth: Int,
+        frameHeight: Int,
+        layout: ExportLayout,
+        background: ExportBackground,
+        scalePreset: ExportScalePreset
+    ): ExportResult = withContext(Dispatchers.IO) {
+        val bitmap = try {
+            renderCleanExportBitmapTiled(frames, activeFrameIndex, frameWidth, frameHeight, layout, background, scalePreset)
+        } catch (_: OutOfMemoryError) {
+            return@withContext ExportResult.Failure("Not enough memory to share at this size. Try 1× Exact scale.")
+        } catch (e: Exception) {
+            return@withContext ExportResult.Failure("Could not render image: ${e.localizedMessage}")
+        }
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = if (layout == ExportLayout.SPRITE_SHEET && frames.size > 1) {
+            "pixtrace_sheet_${frames.size}f_${frameWidth}x${frameHeight}_${timestamp}.png"
+        } else {
+            "pixtrace_${frameWidth}x${frameHeight}_${timestamp}.png"
+        }
+        val outFile = File(exportCacheDir, fileName)
+        val outW = bitmap.width
+        val outH = bitmap.height
+        try {
+            exportCacheDir.listFiles()?.forEach { old ->
+                if (old.isFile && System.currentTimeMillis() - old.lastModified() > 3_600_000L) old.delete()
+            }
+            FileOutputStream(outFile).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    return@withContext ExportResult.Failure("Failed to encode PNG.")
+                }
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
             ExportResult.ReadyToShare(uri = uri, fileName = fileName, outputWidth = outW, outputHeight = outH)
         } catch (e: Exception) {
             ExportResult.Failure(e.localizedMessage ?: "Could not prepare share file.")

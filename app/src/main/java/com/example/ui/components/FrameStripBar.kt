@@ -17,14 +17,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,9 +50,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.FrameSummary
+import com.example.model.TiledPixelBuffer
 import com.example.ui.theme.CheckerDarkA
 import com.example.ui.theme.CheckerDarkB
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.StudioAmber
 import com.example.ui.theme.StudioCardBg
 import com.example.ui.theme.StudioCoral
 import com.example.ui.theme.StudioHairline
@@ -72,17 +77,21 @@ fun FrameStripBar(
     canvasHeight: Int,
     onionSkinEnabled: Boolean,
     isPlaying: Boolean,
+    loopPlayback: Boolean,
     playbackFps: Int,
-    framePixelsProvider: (Int) -> IntArray?,
+    framePixelsProvider: (Int) -> TiledPixelBuffer?,
     onSelectFrame: (Int) -> Unit,
-    onAddFrame: () -> Unit,
-    onDuplicateFrame: () -> Unit,
-    onDeleteFrame: () -> Unit,
+    onGoToPrevFrame: () -> Unit,
+    onGoToNextFrame: () -> Unit,
+    onToggleLoopPlayback: () -> Unit,
     onToggleOnionSkin: () -> Unit,
     onTogglePlayback: () -> Unit,
-    onCycleFps: () -> Unit,
+    onOpenAnimationSheet: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isOnLastFrame = activeFrameIndex >= frames.lastIndex
+    val hasPrevFrame = activeFrameIndex > 0
+
     Surface(
         color = StudioRailBg,
         modifier = modifier.fillMaxWidth()
@@ -95,8 +104,8 @@ fun FrameStripBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
-                    .padding(horizontal = 6.dp),
+                    .height(60.dp)
+                    .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // Play / Stop preview
@@ -119,26 +128,37 @@ fun FrameStripBar(
                     )
                 }
 
-                // FPS pill (visible when multi-frame)
-                if (frames.size > 1) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(StudioCardBg)
-                            .border(1.dp, StudioHairline, RoundedCornerShape(8.dp))
-                            .clickable(onClick = onCycleFps)
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                            .testTag("fps_button")
-                    ) {
-                        Text(
-                            text = "${playbackFps}f",
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = StudioInk
-                        )
-                    }
-                    Spacer(Modifier.width(4.dp))
+                // Loop toggle
+                IconButton(
+                    onClick = onToggleLoopPlayback,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (loopPlayback) StudioMintDark.copy(alpha = 0.45f) else Color.Transparent)
+                        .testTag("loop_playback_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Repeat,
+                        contentDescription = if (loopPlayback) "Loop playback on" else "Loop playback off",
+                        tint = if (loopPlayback) StudioMint else StudioMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                // Prev frame <
+                IconButton(
+                    onClick = onGoToPrevFrame,
+                    enabled = hasPrevFrame,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("prev_frame_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = "Previous frame",
+                        tint = if (hasPrevFrame) StudioInk else StudioMuted.copy(alpha = 0.3f),
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
 
                 // Scrollable Frame Thumbnails
@@ -146,57 +166,70 @@ fun FrameStripBar(
                     modifier = Modifier
                         .weight(1f)
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     frames.forEachIndexed { idx, summary ->
                         val isActive = idx == activeFrameIndex
-                        val framePixels = framePixelsProvider(idx)
+                        val frameBuffer = framePixelsProvider(idx)
                         FrameThumbnailTile(
                             frameNumber = idx + 1,
-                            pixels = framePixels,
+                            buffer = frameBuffer,
                             width = canvasWidth,
                             height = canvasHeight,
                             revision = summary.revision,
+                            durationMs = summary.durationMs,
                             selected = isActive,
                             onClick = { onSelectFrame(idx) }
                         )
                     }
-
-                    // Add blank frame (switches immediately with previous frame ghost visible!)
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(StudioMintDark.copy(alpha = 0.55f))
-                            .border(1.dp, StudioMint.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
-                            .clickable(onClick = onAddFrame)
-                            .testTag("add_frame_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Add next frame",
-                            tint = StudioMint,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
 
-                // Duplicate current frame
-                IconButton(
-                    onClick = onDuplicateFrame,
+                Spacer(Modifier.width(2.dp))
+
+                // Smart Next Frame button: jumps forward if next exists, else deep-copies previous frame
+                Box(
                     modifier = Modifier
                         .size(48.dp)
-                        .testTag("duplicate_frame_button")
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (isOnLastFrame) StudioMintDark.copy(alpha = 0.72f)
+                            else StudioCardBg
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (isOnLastFrame) StudioMint.copy(alpha = 0.85f) else StudioHairline,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable(onClick = onGoToNextFrame)
+                        .testTag("next_frame_button"),
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ContentCopy,
-                        contentDescription = "Duplicate frame",
-                        tint = StudioInk,
-                        modifier = Modifier.size(18.dp)
+                        imageVector = if (isOnLastFrame) Icons.Default.Add else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = if (isOnLastFrame) "Copy to new next frame" else "Go to next frame",
+                        tint = if (isOnLastFrame) StudioMint else StudioInk,
+                        modifier = Modifier.size(22.dp)
                     )
+                    if (isOnLastFrame) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(3.dp)
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(StudioMint),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = Color(0xFF052E16),
+                                modifier = Modifier.size(10.dp)
+                            )
+                        }
+                    }
                 }
 
                 // Onion skin ghost toggle
@@ -210,25 +243,41 @@ fun FrameStripBar(
                 ) {
                     Icon(
                         imageVector = Icons.Default.FilterNone,
-                        contentDescription = "Toggle previous frame ghost",
+                        contentDescription = "Toggle onion skin ghosts",
                         tint = if (onionSkinEnabled) StudioSky else StudioMuted,
                         modifier = Modifier.size(18.dp)
                     )
                 }
 
-                // Delete active frame (shown when >1 frame)
-                if (frames.size > 1) {
-                    IconButton(
-                        onClick = onDeleteFrame,
+                // Animation Settings & Timeline Actions (FPS, duration, reorder, duplicate, blank, delete)
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenAnimationSheet)
+                        .testTag("animation_settings_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "Animation settings ($playbackFps FPS)",
+                        tint = StudioInk,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Box(
                         modifier = Modifier
-                            .size(48.dp)
-                            .testTag("delete_frame_button")
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(StudioCardBg)
+                            .padding(horizontal = 3.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "Delete frame",
-                            tint = StudioCoral,
-                            modifier = Modifier.size(18.dp)
+                        Text(
+                            text = "${playbackFps}f",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = StudioMint
                         )
                     }
                 }
@@ -240,17 +289,25 @@ fun FrameStripBar(
 @Composable
 private fun FrameThumbnailTile(
     frameNumber: Int,
-    pixels: IntArray?,
+    buffer: TiledPixelBuffer?,
     width: Int,
     height: Int,
     revision: Long,
+    durationMs: Int?,
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    val thumbBitmap = remember(width, height, revision, pixels != null) {
-        val safe = pixels ?: return@remember null
-        if (safe.size < width * height) return@remember null
-        Bitmap.createBitmap(safe, width, height, Bitmap.Config.ARGB_8888).asImageBitmap()
+    val thumbData = remember(width, height, revision, buffer != null) {
+        val safe = buffer ?: return@remember null
+        if (!safe.hasAnyDrawnPixels()) return@remember null
+        runCatching {
+            val (px, tw, th) = safe.renderThumbnailPixels(64)
+            Triple(
+                Bitmap.createBitmap(px, tw, th, Bitmap.Config.ARGB_8888).asImageBitmap(),
+                tw,
+                th
+            )
+        }.getOrNull()
     }
 
     Box(
@@ -279,17 +336,42 @@ private fun FrameThumbnailTile(
                     )
                 }
             }
-            if (thumbBitmap != null) {
-                val s = min(size.width / width.toFloat(), size.height / height.toFloat()) * 0.9f
-                val dw = width * s
-                val dh = height * s
+            if (thumbData != null) {
+                val (thumbBitmap, tw, th) = thumbData
+                val s = min(size.width / tw.toFloat(), size.height / th.toFloat()) * 0.9f
+                val dw = tw * s
+                val dh = th * s
                 drawImage(
                     image = thumbBitmap,
                     srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(width, height),
-                    dstOffset = IntOffset(((size.width - dw) * 0.5f).roundToInt(), ((size.height - dh) * 0.5f).roundToInt()),
+                    srcSize = IntSize(tw, th),
+                    dstOffset = IntOffset(
+                        ((size.width - dw) * 0.5f).roundToInt(),
+                        ((size.height - dh) * 0.5f).roundToInt()
+                    ),
                     dstSize = IntSize(dw.roundToInt().coerceAtLeast(1), dh.roundToInt().coerceAtLeast(1)),
                     filterQuality = FilterQuality.None
+                )
+            }
+        }
+
+        // Per-frame duration override badge (top-left amber pill)
+        if (durationMs != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .background(
+                        color = Color(0xDD1A1404),
+                        shape = RoundedCornerShape(bottomEnd = 6.dp)
+                    )
+                    .padding(horizontal = 3.dp, vertical = 1.dp)
+            ) {
+                Text(
+                    text = if (durationMs >= 1000) "${durationMs / 1000}s" else "${durationMs}m",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = StudioAmber
                 )
             }
         }

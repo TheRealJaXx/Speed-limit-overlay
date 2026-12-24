@@ -1,9 +1,13 @@
 package com.example.data
 
 import com.example.model.CanvasConstraints
+import com.example.model.CropAnchor
 import com.example.model.GridPoint
+import com.example.model.MemoryCheckResult
 import com.example.model.MirrorMode
 import com.example.model.PixelStrokeDiff
+import com.example.model.TiledPixelBuffer
+import com.example.model.TiledPixelDiff
 import java.util.ArrayDeque
 import kotlin.math.abs
 import kotlin.math.max
@@ -17,7 +21,73 @@ import kotlin.math.roundToInt
  */
 object PixelEngine {
 
-    fun clampSize(size: Int): Int = size.coerceIn(CanvasConstraints.MIN_SIZE, CanvasConstraints.MAX_SIZE)
+    fun clampSize(size: Int): Int = size.coerceAtLeast(CanvasConstraints.MIN_SIZE)
+
+    /**
+     * Estimates dense worst-case memory (in bytes) for rendering/exporting one canvas layer.
+     * Sparse tiled storage uses far less when the canvas is mostly transparent, so we warn
+     * rather than enforce a hard-coded pixel limit.
+     */
+    fun estimateDenseFrameBytes(width: Int, height: Int): Long {
+        if (width <= 0 || height <= 0) return Long.MAX_VALUE
+        val pixels = width.toLong() * height.toLong()
+        if (pixels > Long.MAX_VALUE / 4L) return Long.MAX_VALUE
+        return pixels * 4L
+    }
+
+    fun checkMemoryBudget(
+        width: Int,
+        height: Int,
+        frameCount: Int = 1,
+        availableHeapBytes: Long = estimateAvailableHeapBytes()
+    ): MemoryCheckResult {
+        val safeW = width.coerceAtLeast(1)
+        val safeH = height.coerceAtLeast(1)
+        val perFrameBytes = estimateDenseFrameBytes(safeW, safeH)
+        if (perFrameBytes == Long.MAX_VALUE || safeW.toLong() * safeH.toLong() > 100_000_000L) {
+            val estMb = (perFrameBytes.coerceAtMost(Int.MAX_VALUE.toLong() * 1024L * 1024L) / (1024L * 1024L)).toInt()
+            val availMb = (availableHeapBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+            return MemoryCheckResult.TooLarge(
+                estimatedMb = estMb.coerceAtLeast(1),
+                availableMb = availMb,
+                message = "${safeW}×${safeH} is extremely large (${safeW.toLong() * safeH.toLong() / 1_000_000L} MP) and exceeds this device's safe working memory."
+            )
+        }
+        val safeFrames = frameCount.coerceAtLeast(1).toLong()
+        // Worst-case dense estimate (active canvas + display bitmap + undo headroom)
+        val totalDenseBytes = if (perFrameBytes > Long.MAX_VALUE / (safeFrames + 1L)) {
+            Long.MAX_VALUE
+        } else {
+            perFrameBytes * (safeFrames + 1L)
+        }
+        val estMb = ((totalDenseBytes / (1024L * 1024L)).coerceAtLeast(1L)).toInt()
+        val availMb = ((availableHeapBytes / (1024L * 1024L)).coerceAtLeast(1L)).toInt()
+        val ratio = totalDenseBytes.toDouble() / availableHeapBytes.coerceAtLeast(1L).toDouble()
+
+        return when {
+            ratio > 0.75 || perFrameBytes > availableHeapBytes / 2L -> {
+                MemoryCheckResult.TooLarge(
+                    estimatedMb = estMb,
+                    availableMb = availMb,
+                    message = "A ${safeW}×${safeH} canvas can use ~$estMb MB when filled (about $availMb MB free). Drawing or exporting may fail on this device."
+                )
+            }
+            ratio > 0.30 || safeW > 1024 || safeH > 1024 -> {
+                MemoryCheckResult.Warning(
+                    estimatedMb = estMb,
+                    availableMb = availMb,
+                    message = "Large canvas (${safeW}×${safeH}): uses sparse tiles so blank areas stay light, up to ~$estMb MB if fully painted ($availMb MB free)."
+                )
+            }
+            else -> MemoryCheckResult.Ok
+        }
+    }
+
+    fun estimateAvailableHeapBytes(): Long {
+        val rt = Runtime.getRuntime()
+        val used = rt.totalMemory() - rt.freeMemory()
+        return (rt.maxMemory() - used).coerceAtLeast(16L * 1024L * 1024L)
+    }
 
     fun mirrorPoints(
         x: Int,
@@ -211,6 +281,226 @@ object PixelEngine {
         }
     }
 
+    fun applyTiledDiff(buffer: TiledPixelBuffer, diff: TiledPixelDiff, forward: Boolean) {
+        val colors = if (forward) diff.afterColors else diff.beforeColors
+        for (i in diff.xs.indices) {
+            buffer.setPixel(diff.xs[i], diff.ys[i], colors[i])
+        }
+    }
+
+    /**
+     * Iterative 4-connected flood fill on a sparse TiledPixelBuffer.
+     * Uses a safety cap (maxCells) so filling an empty multi-megapixel canvas warns cleanly
+     * instead of freezing or crashing with OutOfMemoryError.
+     * Returns null when the fill region exceeds maxCells.
+     */
+    fun floodFillTiled(
+        buffer: TiledPixelBuffer,
+        startX: Int,
+        startY: Int,
+        replacementColor: Int,
+        maxCells: Int = MAX_FLOOD_FILL_CELLS
+    ): TiledPixelDiff? {
+        val w = buffer.width
+        val h = buffer.height
+        if (startX !in 0 until w || startY !in 0 until h) {
+            return TiledPixelDiff(IntArray(0), IntArray(0), IntArray(0), IntArray(0))
+        }
+        val targetColor = buffer.getPixel(startX, startY)
+        if (targetColor == replacementColor) {
+            return TiledPixelDiff(IntArray(0), IntArray(0), IntArray(0), IntArray(0))
+        }
+
+        val visited = HashSet<Long>(512)
+        val queue = ArrayDeque<Long>(512)
+        val xs = ArrayList<Int>(512)
+        val ys = ArrayList<Int>(512)
+
+        fun pack(px: Int, py: Int): Long = (px.toLong() shl 32) or (py.toLong() and 0xFFFFFFFFL)
+
+        val startKey = pack(startX, startY)
+        visited.add(startKey)
+        queue.addLast(startKey)
+
+        while (queue.isNotEmpty()) {
+            val key = queue.removeFirst()
+            val x = (key ushr 32).toInt()
+            val y = (key and 0xFFFFFFFFL).toInt()
+            if (buffer.getPixel(x, y) != targetColor) continue
+
+            xs.add(x)
+            ys.add(y)
+            if (xs.size > maxCells) {
+                return null
+            }
+
+            if (x > 0) {
+                val left = pack(x - 1, y)
+                if (visited.add(left) && buffer.getPixel(x - 1, y) == targetColor) {
+                    queue.addLast(left)
+                }
+            }
+            if (x < w - 1) {
+                val right = pack(x + 1, y)
+                if (visited.add(right) && buffer.getPixel(x + 1, y) == targetColor) {
+                    queue.addLast(right)
+                }
+            }
+            if (y > 0) {
+                val up = pack(x, y - 1)
+                if (visited.add(up) && buffer.getPixel(x, y - 1) == targetColor) {
+                    queue.addLast(up)
+                }
+            }
+            if (y < h - 1) {
+                val down = pack(x, y + 1)
+                if (visited.add(down) && buffer.getPixel(x, y + 1) == targetColor) {
+                    queue.addLast(down)
+                }
+            }
+        }
+
+        val before = IntArray(xs.size) { targetColor }
+        val after = IntArray(xs.size) { replacementColor }
+        for (i in xs.indices) {
+            buffer.setPixel(xs[i], ys[i], replacementColor)
+        }
+        return TiledPixelDiff(xs.toIntArray(), ys.toIntArray(), before, after)
+    }
+
+    /**
+     * Sparse-aware nearest-neighbor resize keeping crisp pixel edges at any target size.
+     */
+    fun resizeNearestNeighborTiled(
+        source: TiledPixelBuffer,
+        dstWidth: Int,
+        dstHeight: Int
+    ): TiledPixelBuffer {
+        val safeW = clampSize(dstWidth)
+        val safeH = clampSize(dstHeight)
+        val out = TiledPixelBuffer(safeW, safeH)
+        if (source.allocatedTileCount == 0 || source.width <= 0 || source.height <= 0) {
+            return out
+        }
+        val srcW = source.width
+        val srcH = source.height
+        val scaleX = safeW.toDouble() / srcW.toDouble()
+        val scaleY = safeH.toDouble() / srcH.toDouble()
+
+        if (safeW >= srcW && safeH >= srcH) {
+            // Upscaling: iterate only occupied source tiles and stamp crisp rectangles
+            source.forEachOccupiedTile { tx, ty, tile ->
+                val baseX = tx * TiledPixelBuffer.TILE_SIZE
+                val baseY = ty * TiledPixelBuffer.TILE_SIZE
+                val tileW = min(TiledPixelBuffer.TILE_SIZE, srcW - baseX)
+                val tileH = min(TiledPixelBuffer.TILE_SIZE, srcH - baseY)
+                for (ly in 0 until tileH) {
+                    val sy = baseY + ly
+                    val dyStart = (sy * scaleY).toInt().coerceIn(0, safeH - 1)
+                    val dyEnd = (((sy + 1) * scaleY).toInt() - 1).coerceIn(dyStart, safeH - 1)
+                    for (lx in 0 until tileW) {
+                        val c = tile[ly * TiledPixelBuffer.TILE_SIZE + lx]
+                        if (c == 0) continue
+                        val sx = baseX + lx
+                        val dxStart = (sx * scaleX).toInt().coerceIn(0, safeW - 1)
+                        val dxEnd = (((sx + 1) * scaleX).toInt() - 1).coerceIn(dxStart, safeW - 1)
+                        for (dy in dyStart..dyEnd) {
+                            for (dx in dxStart..dxEnd) {
+                                out.setPixel(dx, dy, c)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Downscaling / mixed: sample each destination pixel directly
+            for (y in 0 until safeH) {
+                val sy = ((y + 0.5) * srcH / safeH).toInt().coerceIn(0, srcH - 1)
+                for (x in 0 until safeW) {
+                    val sx = ((x + 0.5) * srcW / safeW).toInt().coerceIn(0, srcW - 1)
+                    val c = source.getPixel(sx, sy)
+                    if (c != 0) out.setPixel(x, y, c)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Crops or expands a TiledPixelBuffer while keeping every pixel at its exact 1:1 size.
+     * Anchor determines where the original drawing sits inside the new frame.
+     */
+    fun cropOrExpandTiled(
+        source: TiledPixelBuffer,
+        dstWidth: Int,
+        dstHeight: Int,
+        anchor: CropAnchor
+    ): TiledPixelBuffer {
+        val safeW = clampSize(dstWidth)
+        val safeH = clampSize(dstHeight)
+        val out = TiledPixelBuffer(safeW, safeH)
+        if (source.allocatedTileCount == 0) return out
+
+        val offsetX = ((safeW - source.width) * anchor.xFactor).roundToInt()
+        val offsetY = ((safeH - source.height) * anchor.yFactor).roundToInt()
+
+        source.forEachOccupiedTile { tx, ty, tile ->
+            val baseX = tx * TiledPixelBuffer.TILE_SIZE
+            val baseY = ty * TiledPixelBuffer.TILE_SIZE
+            val tileW = min(TiledPixelBuffer.TILE_SIZE, source.width - baseX)
+            val tileH = min(TiledPixelBuffer.TILE_SIZE, source.height - baseY)
+            for (ly in 0 until tileH) {
+                val dy = baseY + ly + offsetY
+                if (dy !in 0 until safeH) continue
+                for (lx in 0 until tileW) {
+                    val c = tile[ly * TiledPixelBuffer.TILE_SIZE + lx]
+                    if (c == 0) continue
+                    val dx = baseX + lx + offsetX
+                    if (dx !in 0 until safeW) continue
+                    out.setPixel(dx, dy, c)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Composes all tiled frames horizontally side-by-side into a flat ARGB sprite sheet.
+     */
+    fun composeSpriteSheetTiled(
+        frames: List<TiledPixelBuffer>,
+        frameWidth: Int,
+        frameHeight: Int,
+        backgroundArgb: Int?
+    ): IntArray {
+        val safeCount = frames.size.coerceAtLeast(1)
+        val sheetW = frameWidth * safeCount
+        val out = IntArray(sheetW * frameHeight)
+        if (backgroundArgb != null) out.fill(backgroundArgb)
+
+        frames.forEachIndexed { frameIndex, frame ->
+            val offsetX = frameIndex * frameWidth
+            frame.forEachOccupiedTile { tx, ty, tile ->
+                val baseX = tx * TiledPixelBuffer.TILE_SIZE
+                val baseY = ty * TiledPixelBuffer.TILE_SIZE
+                val tileW = min(TiledPixelBuffer.TILE_SIZE, frameWidth - baseX)
+                val tileH = min(TiledPixelBuffer.TILE_SIZE, frameHeight - baseY)
+                for (ly in 0 until tileH) {
+                    val dstRow = (baseY + ly) * sheetW + offsetX + baseX
+                    val srcRow = ly * TiledPixelBuffer.TILE_SIZE
+                    for (lx in 0 until tileW) {
+                        val fg = tile[srcRow + lx]
+                        if (fg == 0) continue
+                        out[dstRow + lx] = if (backgroundArgb == null) fg else alphaBlendOver(fg, backgroundArgb)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private const val MAX_FLOOD_FILL_CELLS = 262_144 // 512x512 contiguous fill safety guard
+
     fun computeExportFactor(width: Int, height: Int, presetScale: Int?): Int {
         if (presetScale != null) return presetScale.coerceAtLeast(1)
         val longest = max(width, height).coerceAtLeast(1)
@@ -280,7 +570,7 @@ object PixelEngine {
         return out
     }
 
-    private fun alphaBlendOver(fg: Int, bg: Int): Int {
+    fun alphaBlendOver(fg: Int, bg: Int): Int {
         val fgA = (fg ushr 24) and 0xFF
         if (fgA == 0) return bg
         if (fgA == 255) return fg
@@ -303,6 +593,219 @@ object PixelEngine {
         return (outA shl 24) or (outR shl 16) or (outG shl 8) or outB
     }
 
+    /**
+     * Multiplies a pixel's alpha channel by a layer opacity factor [0f..1f].
+     */
+    fun applyOpacity(argb: Int, opacity: Float): Int {
+        val a = (argb ushr 24) and 0xFF
+        if (a == 0) return 0
+        val clamped = opacity.coerceIn(0f, 1f)
+        if (clamped >= 0.999f) return argb
+        val newA = (a * clamped).roundToInt().coerceIn(0, 255)
+        if (newA == 0) return 0
+        return (newA shl 24) or (argb and 0x00FFFFFF)
+    }
+
+    /**
+     * Expands a center pixel into a crisp square pixel brush footprint (1..16 px).
+     */
+    fun brushPoints(
+        cx: Int,
+        cy: Int,
+        brushSize: Int,
+        width: Int,
+        height: Int
+    ): List<GridPoint> {
+        val size = brushSize.coerceIn(1, 16)
+        if (size == 1) {
+            return if (cx in 0 until width && cy in 0 until height) listOf(GridPoint(cx, cy)) else emptyList()
+        }
+        val startOffset = -(size / 2)
+        val endOffset = startOffset + size - 1
+        val out = ArrayList<GridPoint>(size * size)
+        for (dy in startOffset..endOffset) {
+            val py = cy + dy
+            if (py !in 0 until height) continue
+            for (dx in startOffset..endOffset) {
+                val px = cx + dx
+                if (px !in 0 until width) continue
+                out.add(GridPoint(px, py))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Integer ellipse rasterizer supporting both crisp pixel outlines and filled ovals.
+     */
+    fun ellipsePoints(
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int,
+        filled: Boolean
+    ): List<GridPoint> {
+        val left = min(x0, x1)
+        val right = max(x0, x1)
+        val top = min(y0, y1)
+        val bottom = max(y0, y1)
+        val w = right - left + 1
+        val h = bottom - top + 1
+        if (w <= 2 || h <= 2) {
+            return rectanglePoints(left, top, right, bottom, filled = true)
+        }
+
+        val cx = (left + right) / 2.0
+        val cy = (top + bottom) / 2.0
+        val rx = w / 2.0
+        val ry = h / 2.0
+        val rx2 = rx * rx
+        val ry2 = ry * ry
+
+        val seen = LinkedHashSet<Long>()
+        fun addPoint(px: Int, py: Int) {
+            if (px in left..right && py in top..bottom) {
+                seen.add((px.toLong() shl 32) or (py.toLong() and 0xFFFFFFFFL))
+            }
+        }
+
+        if (filled) {
+            for (y in top..bottom) {
+                val dy = (y + 0.5) - (top + h / 2.0)
+                val ny = dy / ry
+                val inside = 1.0 - ny * ny
+                if (inside < 0.0) continue
+                val halfSpan = kotlin.math.sqrt(inside) * rx
+                val sx = kotlin.math.ceil(cx + 0.5 - halfSpan - 0.5).toInt().coerceIn(left, right)
+                val ex = kotlin.math.floor(cx + 0.5 + halfSpan - 0.5).toInt().coerceIn(left, right)
+                for (x in sx..ex) {
+                    addPoint(x, y)
+                }
+            }
+        } else {
+            // Crisp midpoint-style scanline outline combining X and Y passes for gap-free symmetry
+            val halfW = (w - 1) / 2.0
+            val halfH = (h - 1) / 2.0
+            val steps = (max(w, h) * 4).coerceAtLeast(32)
+            for (i in 0..steps) {
+                val angle = (2.0 * Math.PI * i) / steps
+                val px = (cx + halfW * kotlin.math.cos(angle)).roundToInt()
+                val py = (cy + halfH * kotlin.math.sin(angle)).roundToInt()
+                addPoint(px, py)
+            }
+            // Ensure no diagonal-only gaps by checking normalized implicit distance
+            if (rx2 > 0.0 && ry2 > 0.0 && w <= 4 && h <= 4) {
+                return rectanglePoints(left, top, right, bottom, filled = false)
+            }
+        }
+
+        return seen.map { key ->
+            GridPoint((key ushr 32).toInt(), (key and 0xFFFFFFFFL).toInt())
+        }
+    }
+
+    /**
+     * Composites visible layers bottom-to-top using Porter-Duff source-over blending
+     * multiplied by each layer's opacity. Sparse-aware so blank regions stay free.
+     */
+    fun compositeLayersTiled(
+        layers: List<Pair<TiledPixelBuffer, Float>>,
+        width: Int,
+        height: Int
+    ): TiledPixelBuffer {
+        val out = TiledPixelBuffer(width, height)
+        for ((buffer, rawOpacity) in layers) {
+            val opacity = rawOpacity.coerceIn(0f, 1f)
+            if (opacity <= 0.001f || buffer.allocatedTileCount == 0) continue
+            buffer.forEachOccupiedTile { tx, ty, tile ->
+                val baseX = tx * TiledPixelBuffer.TILE_SIZE
+                val baseY = ty * TiledPixelBuffer.TILE_SIZE
+                val tileW = min(TiledPixelBuffer.TILE_SIZE, width - baseX)
+                val tileH = min(TiledPixelBuffer.TILE_SIZE, height - baseY)
+                for (ly in 0 until tileH) {
+                    val py = baseY + ly
+                    val srcRow = ly * TiledPixelBuffer.TILE_SIZE
+                    for (lx in 0 until tileW) {
+                        val raw = tile[srcRow + lx]
+                        if (raw == 0) continue
+                        val fg = applyOpacity(raw, opacity)
+                        if (fg == 0) continue
+                        val px = baseX + lx
+                        val bg = out.getPixel(px, py)
+                        out.setPixel(px, py, alphaBlendOver(fg, bg))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fun flipPixelsHorizontal(pixels: IntArray, width: Int, height: Int): IntArray {
+        val out = IntArray(width * height)
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                out[row + (width - 1 - x)] = pixels[row + x]
+            }
+        }
+        return out
+    }
+
+    fun flipPixelsVertical(pixels: IntArray, width: Int, height: Int): IntArray {
+        val out = IntArray(width * height)
+        for (y in 0 until height) {
+            val srcRow = y * width
+            val dstRow = (height - 1 - y) * width
+            System.arraycopy(pixels, srcRow, out, dstRow, width)
+        }
+        return out
+    }
+
+    /**
+     * Rotates an ARGB pixel block 90 degrees clockwise. Returns (newPixels, newWidth, newHeight).
+     */
+    fun rotatePixels90Cw(pixels: IntArray, width: Int, height: Int): Triple<IntArray, Int, Int> {
+        val newW = height
+        val newH = width
+        val out = IntArray(newW * newH)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val dstX = height - 1 - y
+                val dstY = x
+                out[dstY * newW + dstX] = pixels[y * width + x]
+            }
+        }
+        return Triple(out, newW, newH)
+    }
+
+    /**
+     * Scales a dense ARGB image array into a sparse TiledPixelBuffer using crisp nearest-neighbor sampling.
+     */
+    fun nearestNeighborScaleToTiled(
+        srcPixels: IntArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int
+    ): TiledPixelBuffer {
+        val safeW = clampSize(dstWidth)
+        val safeH = clampSize(dstHeight)
+        val out = TiledPixelBuffer(safeW, safeH)
+        if (srcWidth <= 0 || srcHeight <= 0 || srcPixels.size < srcWidth * srcHeight) return out
+        for (y in 0 until safeH) {
+            val sy = ((y + 0.5) * srcHeight / safeH).toInt().coerceIn(0, srcHeight - 1)
+            val srcRow = sy * srcWidth
+            for (x in 0 until safeW) {
+                val sx = ((x + 0.5) * srcWidth / safeW).toInt().coerceIn(0, srcWidth - 1)
+                val c = srcPixels[srcRow + sx]
+                if ((c ushr 24) != 0) {
+                    out.setPixel(x, y, c)
+                }
+            }
+        }
+        return out
+    }
+
     fun hasAnyDrawnPixels(pixels: IntArray): Boolean {
         for (c in pixels) {
             if ((c ushr 24) != 0) return true
@@ -318,15 +821,61 @@ object PixelEngine {
         return count
     }
 
-    fun formatHex(argb: Int): String {
-        val rgb = argb and 0xFFFFFF
-        return "#%06X".format(rgb)
+    fun formatHex(argb: Int, includeAlpha: Boolean = false): String {
+        return if (includeAlpha) {
+            "#%08X".format(argb)
+        } else {
+            "#%06X".format(argb and 0xFFFFFF)
+        }
     }
 
     fun parseHexColor(raw: String): Int? {
         val cleaned = raw.trim().removePrefix("#")
-        if (cleaned.length != 6) return null
-        val rgb = cleaned.toIntOrNull(16) ?: return null
-        return (0xFF shl 24) or rgb
+        return when (cleaned.length) {
+            6 -> {
+                val rgb = cleaned.toIntOrNull(16) ?: return null
+                (0xFF shl 24) or rgb
+            }
+            8 -> {
+                val argbLong = cleaned.toLongOrNull(16) ?: return null
+                argbLong.toInt()
+            }
+            else -> null
+        }
     }
+}
+
+/**
+ * Pure Kotlin animation timeline helpers (playback timing, looping, and safe frame index moves).
+ */
+object AnimationTiming {
+    const val MIN_FPS = 1
+    const val MAX_FPS = 24
+    const val MIN_FRAME_DURATION_MS = 20
+    const val MAX_FRAME_DURATION_MS = 5000
+
+    fun frameDelayMs(defaultFps: Int, frameDurationMs: Int?): Long {
+        if (frameDurationMs != null) {
+            return frameDurationMs.coerceIn(MIN_FRAME_DURATION_MS, MAX_FRAME_DURATION_MS).toLong()
+        }
+        val safeFps = defaultFps.coerceIn(MIN_FPS, MAX_FPS)
+        return (1000L / safeFps).coerceAtLeast(40L)
+    }
+
+    /**
+     * Returns the next frame index during playback, or null when loop is disabled and playback
+     * has reached the end of the timeline.
+     */
+    fun nextPlaybackIndex(currentIndex: Int, frameCount: Int, loop: Boolean): Int? {
+        if (frameCount <= 1) return null
+        val next = currentIndex + 1
+        return when {
+            next < frameCount -> next
+            loop -> 0
+            else -> null
+        }
+    }
+
+    fun clampDurationMs(rawMs: Int): Int =
+        rawMs.coerceIn(MIN_FRAME_DURATION_MS, MAX_FRAME_DURATION_MS)
 }
