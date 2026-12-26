@@ -34,6 +34,7 @@ data class LoadedProject(
     val frameDurations: List<Int?>,
     val frameBonePoses: List<String>,
     val backdrop: CanvasBackdrop,
+    val backdropCustomColor: Int = 0xFF334155.toInt(),
     val showGrid: Boolean,
     val playbackFps: Int,
     val loopPlayback: Boolean,
@@ -145,6 +146,7 @@ class ProjectRepository(private val context: Context) {
 
         val backdropName = metaJson?.optString("backdrop")
         val backdrop = CanvasBackdrop.entries.firstOrNull { it.name == backdropName } ?: CanvasBackdrop.CHECKER_DARK
+        val backdropCustomColor = metaJson?.optInt("backdropCustomColor", 0xFF334155.toInt()) ?: 0xFF334155.toInt()
         val showGrid = metaJson?.optBoolean("showGrid", true) ?: true
         val playbackFps = metaJson?.optInt("playbackFps", 6)?.coerceIn(1, 24) ?: 6
         val loopPlayback = metaJson?.optBoolean("loopPlayback", true) ?: true
@@ -185,6 +187,7 @@ class ProjectRepository(private val context: Context) {
             frameDurations = frameDurations,
             frameBonePoses = frameBonePoses,
             backdrop = backdrop,
+            backdropCustomColor = backdropCustomColor,
             showGrid = showGrid,
             playbackFps = playbackFps,
             loopPlayback = loopPlayback,
@@ -284,7 +287,14 @@ class ProjectRepository(private val context: Context) {
                         scale = obj.optDouble("scale", 1.0).toFloat().coerceIn(0.15f, 6f),
                         offsetXFraction = obj.optDouble("offsetX", 0.0).toFloat().coerceIn(-2f, 2f),
                         offsetYFraction = obj.optDouble("offsetY", 0.0).toFloat().coerceIn(-2f, 2f),
-                        adjustMode = false
+                        adjustMode = false,
+                        gridSnapLocked = obj.optBoolean("gridSnapLocked", false),
+                        detectedCellWidthPx = if (obj.has("gridCellW")) obj.optDouble("gridCellW").toFloat() else null,
+                        detectedCellHeightPx = if (obj.has("gridCellH")) obj.optDouble("gridCellH").toFloat() else null,
+                        detectedOffsetXPx = obj.optDouble("gridOffX", 0.0).toFloat(),
+                        detectedOffsetYPx = obj.optDouble("gridOffY", 0.0).toFloat(),
+                        detectedCols = if (obj.has("gridCols")) obj.optInt("gridCols") else null,
+                        detectedRows = if (obj.has("gridRows")) obj.optInt("gridRows") else null
                     )
                 )
                 bitmaps[id] = bmp
@@ -327,6 +337,7 @@ class ProjectRepository(private val context: Context) {
         frameDurations: List<Int?>,
         frameBonePoses: List<String>,
         backdrop: CanvasBackdrop,
+        backdropCustomColor: Int = 0xFF334155.toInt(),
         showGrid: Boolean,
         playbackFps: Int,
         loopPlayback: Boolean,
@@ -375,6 +386,7 @@ class ProjectRepository(private val context: Context) {
             activeFrameIndex = activeFrameIndex,
             activeLayerId = activeLayerId,
             backdrop = backdrop,
+            backdropCustomColor = backdropCustomColor,
             showGrid = showGrid,
             playbackFps = playbackFps,
             loopPlayback = loopPlayback,
@@ -858,7 +870,8 @@ class ProjectRepository(private val context: Context) {
         frameBonePoses: List<String> = emptyList(),
         bones: List<BoneDefinition> = emptyList(),
         boneAttachments: Map<String, BonePixelAttachment> = emptyMap(),
-        useRotSprite: Boolean = true
+        useRotSprite: Boolean = true,
+        backdropCustomColor: Int = 0xFF334155.toInt()
     ) {
         val json = JSONObject().apply {
             put("id", meta.id)
@@ -871,6 +884,7 @@ class ProjectRepository(private val context: Context) {
             put("createdAt", meta.createdAt)
             put("updatedAt", meta.updatedAt)
             put("backdrop", backdrop.name)
+            put("backdropCustomColor", backdropCustomColor)
             put("showGrid", showGrid)
             put("playbackFps", playbackFps)
             put("loopPlayback", loopPlayback)
@@ -917,6 +931,13 @@ class ProjectRepository(private val context: Context) {
                     put("scale", ref.scale.toDouble())
                     put("offsetX", ref.offsetXFraction.toDouble())
                     put("offsetY", ref.offsetYFraction.toDouble())
+                    put("gridSnapLocked", ref.gridSnapLocked)
+                    ref.detectedCellWidthPx?.let { put("gridCellW", it.toDouble()) }
+                    ref.detectedCellHeightPx?.let { put("gridCellH", it.toDouble()) }
+                    put("gridOffX", ref.detectedOffsetXPx.toDouble())
+                    put("gridOffY", ref.detectedOffsetYPx.toDouble())
+                    ref.detectedCols?.let { put("gridCols", it) }
+                    ref.detectedRows?.let { put("gridRows", it) }
                 })
             }
             put("refs", refsArr)

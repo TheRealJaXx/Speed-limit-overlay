@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Lock
@@ -120,7 +121,9 @@ fun CanvasSizeSheetContent(
     frameCount: Int,
     hasDrawnPixels: Boolean,
     backdrop: CanvasBackdrop,
+    backdropCustomColor: Int = 0xFF334155.toInt(),
     onSelectBackdrop: (CanvasBackdrop) -> Unit,
+    onSelectBackdropCustomColor: (Int) -> Unit = {},
     onApplySize: (width: Int, height: Int, mode: CanvasResizeMode, anchor: CropAnchor) -> Unit,
     onClearCanvas: () -> Unit,
     onDismiss: () -> Unit
@@ -380,9 +383,20 @@ fun CanvasSizeSheetContent(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        // Display-Only Canvas Backing
+        // Display-Only Canvas Backing (never exported!)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Preview Backdrop (display only)", style = MaterialTheme.typography.titleSmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Display Backdrop", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = "Never exported",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioMint
+                )
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -391,8 +405,48 @@ fun CanvasSizeSheetContent(
                     FilterChip(
                         selected = backdrop == option,
                         onClick = { onSelectBackdrop(option) },
-                        label = { Text(option.label) }
+                        label = { Text(option.label) },
+                        modifier = Modifier.testTag("backdrop_chip_${option.name.lowercase()}")
                     )
+                }
+            }
+            Text(
+                text = "Or pick a custom non-exporting color:",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioMuted
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DefaultPalette.backdropSwatches.forEach { swatch ->
+                    SwatchCircle(
+                        colorArgb = swatch,
+                        selected = backdrop == CanvasBackdrop.SOLID_CUSTOM && (backdropCustomColor or 0xFF000000.toInt()) == swatch,
+                        onClick = { onSelectBackdropCustomColor(swatch) }
+                    )
+                }
+            }
+            if (backdrop == CanvasBackdrop.SOLID_CUSTOM) {
+                val initHsv = remember(backdropCustomColor) {
+                    FloatArray(3).also { AndroidColor.colorToHSV(backdropCustomColor, it) }
+                }
+                var bgHue by remember(backdropCustomColor) { mutableFloatStateOf(initHsv[0]) }
+                var bgSat by remember(backdropCustomColor) { mutableFloatStateOf(initHsv[1]) }
+                var bgVal by remember(backdropCustomColor) { mutableFloatStateOf(initHsv[2]) }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SliderRow("Hue", bgHue, 0f..360f, "${bgHue.roundToInt()}°") {
+                        bgHue = it
+                        onSelectBackdropCustomColor(AndroidColor.HSVToColor(floatArrayOf(bgHue, bgSat, bgVal)))
+                    }
+                    SliderRow("Saturation", bgSat, 0f..1f, "${(bgSat * 100).roundToInt()}%") {
+                        bgSat = it
+                        onSelectBackdropCustomColor(AndroidColor.HSVToColor(floatArrayOf(bgHue, bgSat, bgVal)))
+                    }
+                    SliderRow("Brightness", bgVal, 0f..1f, "${(bgVal * 100).roundToInt()}%") {
+                        bgVal = it
+                        onSelectBackdropCustomColor(AndroidColor.HSVToColor(floatArrayOf(bgHue, bgSat, bgVal)))
+                    }
                 }
             }
         }
@@ -462,6 +516,8 @@ fun TraceLayerSheetContent(
     onOffsetChange: (String, Float, Float) -> Unit,
     onFitModeChange: (String, TraceFitMode) -> Unit,
     onBeginAdjust: (String) -> Unit,
+    onToggleGridSnap: (String) -> Unit = {},
+    onMatchCanvasToGrid: (String) -> Unit = {},
     onResetTransform: (String) -> Unit,
     onRemoveReference: (String) -> Unit,
     onDismiss: () -> Unit
@@ -720,6 +776,49 @@ fun TraceLayerSheetContent(
                     Icon(Icons.Default.RestartAlt, contentDescription = "Reset reference position")
                     Spacer(Modifier.width(4.dp))
                     Text("Reset")
+                }
+            }
+
+            // Gridline auto-snap & lock controls
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilledTonalButton(
+                    onClick = { onToggleGridSnap(activeRef.id) },
+                    enabled = !activeRef.locked,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("trace_sheet_snap_grid_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.GridOn,
+                        contentDescription = null,
+                        tint = if (activeRef.gridSnapLocked) StudioMint else MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = when {
+                            activeRef.gridSnapLocked -> "Grid Locked"
+                            activeRef.detectedCols != null && activeRef.detectedRows != null ->
+                                "Snap ${activeRef.detectedCols}×${activeRef.detectedRows}"
+                            else -> "Snap to Grid"
+                        },
+                        maxLines = 1
+                    )
+                }
+                if (activeRef.detectedCols != null && activeRef.detectedRows != null) {
+                    OutlinedButton(
+                        onClick = {
+                            onMatchCanvasToGrid(activeRef.id)
+                            onDismiss()
+                        },
+                        enabled = !activeRef.locked,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("trace_sheet_match_canvas_button")
+                    ) {
+                        Text("Match ${activeRef.detectedCols}×${activeRef.detectedRows}", maxLines = 1)
+                    }
                 }
             }
         }

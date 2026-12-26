@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AnimationTemplates
 import com.example.data.AnimationTiming
 import com.example.data.BoneEngine
+import com.example.data.GridDetector
+import com.example.data.DetectedGrid
 import com.example.data.ExportResult
 import com.example.data.LoadedProject
 import com.example.data.PaletteRepository
@@ -51,6 +53,7 @@ import com.example.model.SelectionState
 import com.example.model.TiledPixelBuffer
 import com.example.model.TiledPixelDiff
 import com.example.model.TraceFitMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -61,6 +64,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -140,6 +144,7 @@ data class PixelStudioUiState(
     val mirrorMode: MirrorMode = MirrorMode.OFF,
     val showGrid: Boolean = true,
     val backdrop: CanvasBackdrop = CanvasBackdrop.CHECKER_DARK,
+    val backdropCustomColor: Int = 0xFF334155.toInt(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val selection: SelectionState = SelectionState(),
@@ -542,6 +547,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 drawnPixelCount = totalDrawn,
                 occupiedTileCount = totalTiles,
                 backdrop = loaded.backdrop,
+                backdropCustomColor = loaded.backdropCustomColor,
                 showGrid = loaded.showGrid,
                 playbackFps = loaded.playbackFps,
                 loopPlayback = loaded.loopPlayback,
@@ -628,6 +634,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             frameDurations = frameBuffers.map { it.durationMs },
             frameBonePoses = frameBuffers.map { it.bonePoseJson },
             backdrop = state.backdrop,
+            backdropCustomColor = state.backdropCustomColor,
             showGrid = state.showGrid,
             playbackFps = state.playbackFps,
             loopPlayback = state.loopPlayback,
@@ -1262,6 +1269,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleOnionSkinSmartContrast() {
+        _uiState.update {
+            it.copy(
+                onionSkin = it.onionSkin.copy(smartContrast = !it.onionSkin.smartContrast),
+                onionSkinRevision = it.onionSkinRevision + 1
+            )
+        }
+    }
+
     fun toggleLoopPlayback() {
         _uiState.update { it.copy(loopPlayback = !it.loopPlayback) }
         scheduleAutoSave()
@@ -1515,6 +1531,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectBackdrop(backdrop: CanvasBackdrop) {
         _uiState.update { it.copy(backdrop = backdrop) }
+        scheduleAutoSave()
+    }
+
+    fun selectBackdropCustomColor(argb: Int) {
+        val opaque = argb or 0xFF000000.toInt()
+        _uiState.update { it.copy(backdrop = CanvasBackdrop.SOLID_CUSTOM, backdropCustomColor = opaque) }
         scheduleAutoSave()
     }
 
@@ -2323,6 +2345,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pendingRefIsNewImport = true
             pendingNewRefId = refId
 
+            val detectedGrid = withContext(Dispatchers.Default) {
+                runCatching {
+                    val w = bitmap.width
+                    val h = bitmap.height
+                    val px = IntArray(w * h)
+                    bitmap.getPixels(px, 0, w, 0, 0, w, h)
+                    GridDetector.detectGrid(px, w, h)
+                }.getOrNull()
+            }
+
             val newItem = ReferenceImageItem(
                 id = refId,
                 name = name,
@@ -2333,7 +2365,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 scale = 1f,
                 offsetXFraction = 0f,
                 offsetYFraction = 0f,
-                adjustMode = true
+                adjustMode = true,
+                gridSnapLocked = false,
+                detectedCellWidthPx = detectedGrid?.cellWidthPx,
+                detectedCellHeightPx = detectedGrid?.cellHeightPx,
+                detectedOffsetXPx = detectedGrid?.offsetXPx ?: 0f,
+                detectedOffsetYPx = detectedGrid?.offsetYPx ?: 0f,
+                detectedCols = detectedGrid?.cols,
+                detectedRows = detectedGrid?.rows
             )
             _uiState.update {
                 it.copy(
@@ -2343,7 +2382,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     previewPoints = emptyList()
                 )
             }
-            emitMessage("Position \"$name\", then tap Accept")
+            if (detectedGrid != null) {
+                emitMessage("Grid detected (${detectedGrid.cols}×${detectedGrid.rows}) — tap Snap Grid to lock")
+            } else {
+                emitMessage("Position \"$name\", then tap Accept")
+            }
         }
     }
 
@@ -2391,7 +2434,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setReferenceScale(refId: String, scale: Float) {
-        val clamped = scale.coerceIn(0.15f, 6f)
+        val clamped = scale.coerceIn(0.15f, 12f)
         _uiState.update { state ->
             state.copy(
                 referenceImages = state.referenceImages.map {
@@ -2408,7 +2451,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             state.copy(
                 referenceImages = state.referenceImages.map {
-                    if (it.id == refId && !it.locked) it.copy(offsetXFraction = cx, offsetYFraction = cy) else it
+                    if (it.id == refId && !it.locked) {
+                        val finalX = if (it.gridSnapLocked) GridDetector.snapOffsetToCanvasGrid(cx, state.canvasWidth) else cx
+                        val finalY = if (it.gridSnapLocked) GridDetector.snapOffsetToCanvasGrid(cy, state.canvasHeight) else cy
+                        it.copy(offsetXFraction = finalX, offsetYFraction = finalY)
+                    } else it
                 }
             )
         }
@@ -2422,10 +2469,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 referenceImages = state.referenceImages.map {
                     if (it.id == target.id) {
+                        val rawX = (it.offsetXFraction + offsetXDelta).coerceIn(-2f, 2f)
+                        val rawY = (it.offsetYFraction + offsetYDelta).coerceIn(-2f, 2f)
                         it.copy(
-                            scale = (it.scale * scaleDelta).coerceIn(0.15f, 6f),
-                            offsetXFraction = (it.offsetXFraction + offsetXDelta).coerceIn(-2f, 2f),
-                            offsetYFraction = (it.offsetYFraction + offsetYDelta).coerceIn(-2f, 2f)
+                            scale = (it.scale * scaleDelta).coerceIn(0.15f, 12f),
+                            offsetXFraction = if (it.gridSnapLocked && scaleDelta == 1f) {
+                                GridDetector.snapOffsetToCanvasGrid(rawX, state.canvasWidth)
+                            } else rawX,
+                            offsetYFraction = if (it.gridSnapLocked && scaleDelta == 1f) {
+                                GridDetector.snapOffsetToCanvasGrid(rawY, state.canvasHeight)
+                            } else rawY
                         )
                     } else it
                 }
@@ -2433,11 +2486,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun snapReferenceToGrid(refId: String) {
+        val state = _uiState.value
+        val target = state.referenceImages.firstOrNull { it.id == refId } ?: return
+        if (target.locked) {
+            emitMessage("Unlock \"${target.name}\" to snap it to the grid")
+            return
+        }
+        val bmp = state.referenceBitmaps[refId] ?: return
+        viewModelScope.launch {
+            val cachedGrid = if (target.detectedCellWidthPx != null && target.detectedCellHeightPx != null &&
+                target.detectedCols != null && target.detectedRows != null
+            ) {
+                DetectedGrid(
+                    cellWidthPx = target.detectedCellWidthPx,
+                    cellHeightPx = target.detectedCellHeightPx,
+                    offsetXPx = target.detectedOffsetXPx,
+                    offsetYPx = target.detectedOffsetYPx,
+                    cols = target.detectedCols,
+                    rows = target.detectedRows,
+                    confidence = 1f
+                )
+            } else {
+                withContext(Dispatchers.Default) {
+                    runCatching {
+                        val px = IntArray(bmp.width * bmp.height)
+                        bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                        GridDetector.detectGrid(px, bmp.width, bmp.height)
+                    }.getOrNull()
+                }
+            }
+
+            if (cachedGrid == null) {
+                emitMessage("No repeating gridlines detected in \"${target.name}\"")
+                return@launch
+            }
+
+            val cur = _uiState.value
+            val snap = GridDetector.computeSnapTransform(
+                imgWidth = bmp.width,
+                imgHeight = bmp.height,
+                canvasWidth = cur.canvasWidth,
+                canvasHeight = cur.canvasHeight,
+                grid = cachedGrid
+            )
+            _uiState.update { st ->
+                st.copy(
+                    referenceImages = st.referenceImages.map { r ->
+                        if (r.id == refId) {
+                            r.copy(
+                                fitMode = snap.fitMode,
+                                scale = snap.scale,
+                                offsetXFraction = snap.offsetXFraction,
+                                offsetYFraction = snap.offsetYFraction,
+                                gridSnapLocked = true,
+                                detectedCellWidthPx = cachedGrid.cellWidthPx,
+                                detectedCellHeightPx = cachedGrid.cellHeightPx,
+                                detectedOffsetXPx = cachedGrid.offsetXPx,
+                                detectedOffsetYPx = cachedGrid.offsetYPx,
+                                detectedCols = cachedGrid.cols,
+                                detectedRows = cachedGrid.rows
+                            )
+                        } else r
+                    }
+                )
+            }
+            scheduleAutoSave()
+            emitMessage("Locked ${cachedGrid.cols}×${cachedGrid.rows} gridlines onto canvas grid")
+        }
+    }
+
+    fun toggleReferenceGridLock(refId: String) {
+        val state = _uiState.value
+        val target = state.referenceImages.firstOrNull { it.id == refId } ?: return
+        if (!target.gridSnapLocked) {
+            snapReferenceToGrid(refId)
+        } else {
+            _uiState.update { st ->
+                st.copy(referenceImages = st.referenceImages.map { r -> if (r.id == refId) r.copy(gridSnapLocked = false) else r })
+            }
+            scheduleAutoSave()
+            emitMessage("Unlocked grid snap for \"${target.name}\"")
+        }
+    }
+
+    fun matchCanvasToReferenceGrid(refId: String) {
+        val state = _uiState.value
+        val target = state.referenceImages.firstOrNull { it.id == refId } ?: return
+        val cols = target.detectedCols ?: return
+        val rows = target.detectedRows ?: return
+        applyCanvasSize(cols, rows, CanvasResizeMode.CROP, CropAnchor.TOP_LEFT)
+        snapReferenceToGrid(refId)
+    }
+
     fun resetReferenceTransform(refId: String) {
         _uiState.update { state ->
             state.copy(
                 referenceImages = state.referenceImages.map {
-                    if (it.id == refId && !it.locked) it.copy(scale = 1f, offsetXFraction = 0f, offsetYFraction = 0f) else it
+                    if (it.id == refId && !it.locked) {
+                        it.copy(scale = 1f, offsetXFraction = 0f, offsetYFraction = 0f, gridSnapLocked = false)
+                    } else it
                 }
             )
         }

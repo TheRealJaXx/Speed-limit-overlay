@@ -56,8 +56,11 @@ import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FormatColorFill
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Grid4x4
+import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.HorizontalRule
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -93,6 +96,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -183,6 +187,7 @@ fun PixelStudioScreen(
     onCycleMirrorMode: () -> Unit,
     onToggleGrid: () -> Unit,
     onSelectBackdrop: (CanvasBackdrop) -> Unit,
+    onSelectBackdropCustomColor: (Int) -> Unit = {},
     onRequestViewReset: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -230,6 +235,7 @@ fun PixelStudioScreen(
     onToggleOnionSkin: () -> Unit,
     onSetOnionSkinOpacity: (Float) -> Unit,
     onToggleOnionSkinNextFrame: () -> Unit,
+    onToggleOnionSkinSmartContrast: () -> Unit = {},
     onTogglePlayback: () -> Unit,
     onToggleLoopPlayback: () -> Unit,
     onSetPlaybackFps: (Int) -> Unit,
@@ -243,6 +249,8 @@ fun PixelStudioScreen(
     onReferenceOffsetChange: (String, Float, Float) -> Unit,
     onReferenceFitModeChange: (String, TraceFitMode) -> Unit,
     onBeginReferenceAdjust: (String?) -> Unit,
+    onToggleReferenceGridLock: (String) -> Unit = {},
+    onMatchCanvasToReferenceGrid: (String) -> Unit = {},
     onAcceptReferencePlacement: () -> Unit,
     onCancelReferencePlacement: () -> Unit,
     onTransformActiveRef: (Float, Float, Float) -> Unit,
@@ -288,6 +296,27 @@ fun PixelStudioScreen(
 ) {
     var activeSheet by remember { mutableStateOf(StudioSheet.NONE) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
+    var zoomCommandCounter by remember { mutableIntStateOf(0) }
+    var zoomCommand by remember { mutableStateOf<Pair<Int, Float>?>(null) }
+    var lastDrawingTool by remember { mutableStateOf(PixelTool.PENCIL) }
+    if (uiState.selectedTool != PixelTool.PAN) {
+        lastDrawingTool = uiState.selectedTool
+    }
+    val togglePanTool = {
+        if (uiState.selectedTool == PixelTool.PAN) {
+            onSelectTool(lastDrawingTool)
+        } else {
+            onSelectTool(PixelTool.PAN)
+        }
+    }
+    val triggerZoomIn = {
+        zoomCommandCounter += 1
+        zoomCommand = zoomCommandCounter to 1.35f
+    }
+    val triggerZoomOut = {
+        zoomCommandCounter += 1
+        zoomCommand = zoomCommandCounter to (1f / 1.35f)
+    }
     val adjustingRef = uiState.adjustingRef
     val isPlacingRef = adjustingRef != null
 
@@ -357,17 +386,20 @@ fun PixelStudioScreen(
                                 onionSkinEnabled = uiState.onionSkin.enabled && !uiState.isPlaying &&
                                     (uiState.hasPreviousFrameGhost || (uiState.onionSkin.showNextFrame && uiState.hasNextFrameGhost)),
                                 onionSkinShowNext = uiState.onionSkin.showNextFrame && uiState.hasNextFrameGhost && !uiState.isPlaying,
+                                onionSkinSmartContrast = uiState.onionSkin.smartContrast,
                                 onionSkinOpacity = uiState.onionSkin.opacity,
                                 selectedTool = uiState.selectedTool,
                                 showGrid = uiState.showGrid,
                                 mirrorMode = uiState.mirrorMode,
                                 backdrop = uiState.backdrop,
+                                backdropCustomColor = uiState.backdropCustomColor,
                                 referenceImages = uiState.referenceImages,
                                 referenceBitmaps = uiState.referenceBitmaps,
                                 selection = uiState.selection,
                                 previewPoints = uiState.previewPoints,
                                 previewColor = uiState.previewColor,
                                 viewResetToken = uiState.viewResetToken,
+                                zoomCommand = zoomCommand,
                                 onZoomChanged = { currentZoom = it },
                                 onStrokeStart = onStrokeStart,
                                 onStrokeMove = onStrokeMove,
@@ -383,7 +415,11 @@ fun PixelStudioScreen(
                                 uiState = uiState,
                                 zoom = currentZoom,
                                 onFitView = onRequestViewReset,
+                                onTogglePan = togglePanTool,
+                                onZoomIn = triggerZoomIn,
+                                onZoomOut = triggerZoomOut,
                                 onStartAdjustRef = { onBeginReferenceAdjust(uiState.activeRefId) },
+                                onToggleRefGridLock = { adjustingRef?.let { onToggleReferenceGridLock(it.id) } },
                                 onAcceptRefPlacement = onAcceptReferencePlacement,
                                 onCancelRefPlacement = onCancelReferencePlacement,
                                 onRefScaleChange = { s -> adjustingRef?.let { onReferenceScaleChange(it.id, s) } },
@@ -452,17 +488,20 @@ fun PixelStudioScreen(
                             onionSkinEnabled = uiState.onionSkin.enabled && !uiState.isPlaying &&
                                 (uiState.hasPreviousFrameGhost || (uiState.onionSkin.showNextFrame && uiState.hasNextFrameGhost)),
                             onionSkinShowNext = uiState.onionSkin.showNextFrame && uiState.hasNextFrameGhost && !uiState.isPlaying,
+                            onionSkinSmartContrast = uiState.onionSkin.smartContrast,
                             onionSkinOpacity = uiState.onionSkin.opacity,
                             selectedTool = uiState.selectedTool,
                             showGrid = uiState.showGrid,
                             mirrorMode = uiState.mirrorMode,
                             backdrop = uiState.backdrop,
+                            backdropCustomColor = uiState.backdropCustomColor,
                             referenceImages = uiState.referenceImages,
                             referenceBitmaps = uiState.referenceBitmaps,
                             selection = uiState.selection,
                             previewPoints = uiState.previewPoints,
                             previewColor = uiState.previewColor,
                             viewResetToken = uiState.viewResetToken,
+                            zoomCommand = zoomCommand,
                             onZoomChanged = { currentZoom = it },
                             onStrokeStart = onStrokeStart,
                             onStrokeMove = onStrokeMove,
@@ -478,7 +517,11 @@ fun PixelStudioScreen(
                             uiState = uiState,
                             zoom = currentZoom,
                             onFitView = onRequestViewReset,
+                            onTogglePan = togglePanTool,
+                            onZoomIn = triggerZoomIn,
+                            onZoomOut = triggerZoomOut,
                             onStartAdjustRef = { onBeginReferenceAdjust(uiState.activeRefId) },
+                            onToggleRefGridLock = { adjustingRef?.let { onToggleReferenceGridLock(it.id) } },
                             onAcceptRefPlacement = onAcceptReferencePlacement,
                             onCancelRefPlacement = onCancelReferencePlacement,
                             onRefScaleChange = { s -> adjustingRef?.let { onReferenceScaleChange(it.id, s) } },
@@ -578,7 +621,9 @@ fun PixelStudioScreen(
                     frameCount = uiState.frames.size,
                     hasDrawnPixels = uiState.frames.any { it.hasDrawnPixels },
                     backdrop = uiState.backdrop,
+                    backdropCustomColor = uiState.backdropCustomColor,
                     onSelectBackdrop = onSelectBackdrop,
+                    onSelectBackdropCustomColor = onSelectBackdropCustomColor,
                     onApplySize = onApplyCanvasSize,
                     onClearCanvas = onClearCanvas,
                     onDismiss = { activeSheet = StudioSheet.NONE }
@@ -614,6 +659,8 @@ fun PixelStudioScreen(
                     onOffsetChange = onReferenceOffsetChange,
                     onFitModeChange = onReferenceFitModeChange,
                     onBeginAdjust = onBeginReferenceAdjust,
+                    onToggleGridSnap = onToggleReferenceGridLock,
+                    onMatchCanvasToGrid = onMatchCanvasToReferenceGrid,
                     onResetTransform = onResetReferenceTransform,
                     onRemoveReference = onRemoveReference,
                     onDismiss = { activeSheet = StudioSheet.NONE }
@@ -651,6 +698,7 @@ fun PixelStudioScreen(
                     onToggleOnionSkin = onToggleOnionSkin,
                     onSetOnionSkinOpacity = onSetOnionSkinOpacity,
                     onToggleOnionSkinNextFrame = onToggleOnionSkinNextFrame,
+                    onToggleOnionSkinSmartContrast = onToggleOnionSkinSmartContrast,
                     onDismiss = { activeSheet = StudioSheet.NONE }
                 )
                 StudioSheet.BONES -> BonesSheetContent(
@@ -868,7 +916,11 @@ private fun CanvasOverlayBadges(
     uiState: PixelStudioUiState,
     zoom: Float,
     onFitView: () -> Unit,
+    onTogglePan: () -> Unit,
+    onZoomIn: () -> Unit,
+    onZoomOut: () -> Unit,
     onStartAdjustRef: () -> Unit,
+    onToggleRefGridLock: () -> Unit,
     onAcceptRefPlacement: () -> Unit,
     onCancelRefPlacement: () -> Unit,
     onRefScaleChange: (Float) -> Unit,
@@ -889,28 +941,88 @@ private fun CanvasOverlayBadges(
 ) {
     val adjustingRef = uiState.adjustingRef
     val activeRefUnlocked = uiState.activeRef != null && !uiState.activeRef!!.locked
+    val isPanSelected = uiState.selectedTool == PixelTool.PAN && adjustingRef == null
 
     Box(modifier = Modifier.fillMaxSize().padding(10.dp)) {
-        Surface(
-            shape = CircleShape,
-            color = StudioRailBg.copy(alpha = 0.86f),
-            border = BorderStroke(1.dp, StudioHairline),
-            modifier = Modifier.align(Alignment.TopStart)
+        // Top-Left: Hand (Pan) + Zoom Out (-) + Zoom In (+) + compact status pill
+        Column(
+            modifier = Modifier.align(Alignment.TopStart),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = StudioRailBg.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, if (isPanSelected) StudioMint.copy(alpha = 0.8f) else StudioHairline),
+                shadowElevation = 4.dp
             ) {
-                Text("${(zoom * 100).roundToInt()}%", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = StudioInk)
-                uiState.activeLayer?.let { l ->
-                    Text(l.name, fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = if (l.locked) StudioAmber else StudioMint, maxLines = 1)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
+                ) {
+                    IconButton(
+                        onClick = onTogglePan,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (isPanSelected) StudioMintDark else Color.Transparent)
+                            .testTag("canvas_hand_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PanTool,
+                            contentDescription = if (isPanSelected) "Switch back to drawing tool" else "Hand tool to pan without drawing",
+                            tint = if (isPanSelected) StudioMint else StudioInk,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onZoomOut,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("canvas_zoom_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Remove,
+                            contentDescription = "Zoom out",
+                            tint = StudioInk,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onZoomIn,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("canvas_zoom_in_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Zoom in",
+                            tint = StudioInk,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
-                if (uiState.frames.size > 1) {
-                    Text("F${uiState.activeFrameIndex + 1}/${uiState.frames.size}", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = StudioSky)
-                }
-                uiState.lastPointerCoord?.let { pt ->
-                    Text("${pt.x},${pt.y}", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = StudioMuted)
+            }
+
+            Surface(
+                shape = CircleShape,
+                color = StudioRailBg.copy(alpha = 0.82f),
+                border = BorderStroke(1.dp, StudioHairline)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Text("${(zoom * 100).roundToInt()}%", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = StudioInk)
+                    uiState.activeLayer?.let { l ->
+                        Text(l.name, fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = if (l.locked) StudioAmber else StudioMint, maxLines = 1)
+                    }
+                    if (uiState.frames.size > 1) {
+                        Text("F${uiState.activeFrameIndex + 1}/${uiState.frames.size}", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = StudioSky)
+                    }
+                    uiState.lastPointerCoord?.let { pt ->
+                        Text("${pt.x},${pt.y}", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp, color = StudioMuted)
+                    }
                 }
             }
         }
@@ -975,8 +1087,12 @@ private fun CanvasOverlayBadges(
                     title = "Position \"${adjustingRef.name}\"",
                     scale = adjustingRef.scale,
                     fitMode = adjustingRef.fitMode,
+                    gridSnapLocked = adjustingRef.gridSnapLocked,
+                    detectedCols = adjustingRef.detectedCols,
+                    detectedRows = adjustingRef.detectedRows,
                     onScaleChange = onRefScaleChange,
                     onFitModeChange = onRefFitModeChange,
+                    onToggleGridSnap = onToggleRefGridLock,
                     onReset = onResetRefTransform,
                     onBack = onCancelRefPlacement,
                     onAccept = onAcceptRefPlacement
@@ -1414,8 +1530,12 @@ private fun TracePlacementBar(
     title: String,
     scale: Float,
     fitMode: TraceFitMode,
+    gridSnapLocked: Boolean,
+    detectedCols: Int?,
+    detectedRows: Int?,
     onScaleChange: (Float) -> Unit,
     onFitModeChange: (TraceFitMode) -> Unit,
+    onToggleGridSnap: () -> Unit,
     onReset: () -> Unit,
     onBack: () -> Unit,
     onAccept: () -> Unit
@@ -1454,14 +1574,49 @@ private fun TracePlacementBar(
                     Icon(Icons.Default.RestartAlt, contentDescription = "Reset reference image position and size", tint = StudioInk)
                 }
             }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = gridSnapLocked,
+                    onClick = onToggleGridSnap,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.GridOn,
+                            contentDescription = null,
+                            tint = if (gridSnapLocked) StudioMint else StudioSky,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = when {
+                                gridSnapLocked -> "Grid Locked"
+                                detectedCols != null && detectedRows != null -> "Snap ${detectedCols}×${detectedRows}"
+                                else -> "Snap Grid"
+                            },
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier.height(48.dp).testTag("trace_placement_snap_grid_chip")
+                )
                 TraceFitMode.entries.forEach { mode ->
-                    FilterChip(selected = fitMode == mode, onClick = { onFitModeChange(mode) }, label = { Text(mode.label, fontSize = 12.sp, maxLines = 1) })
+                    FilterChip(
+                        selected = fitMode == mode,
+                        onClick = { onFitModeChange(mode) },
+                        label = { Text(mode.label, fontSize = 12.sp, maxLines = 1) },
+                        modifier = Modifier.height(48.dp)
+                    )
                 }
             }
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Size", style = MaterialTheme.typography.labelMedium, color = StudioMuted)
-                Slider(value = scale.coerceIn(0.2f, 4f), onValueChange = onScaleChange, valueRange = 0.2f..4f, modifier = Modifier.weight(1f).testTag("trace_placement_scale_slider"))
+                Slider(value = scale.coerceIn(0.2f, 12f), onValueChange = onScaleChange, valueRange = 0.2f..12f, modifier = Modifier.weight(1f).testTag("trace_placement_scale_slider"))
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onBack, modifier = Modifier.weight(1f).height(48.dp).testTag("trace_placement_back_button")) {

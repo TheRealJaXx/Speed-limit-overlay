@@ -23,7 +23,8 @@ enum class CanvasBackdrop(val label: String) {
     CHECKER_DARK("Dark Grid"),
     CHECKER_LIGHT("Light Grid"),
     SOLID_WHITE("White"),
-    SOLID_BLACK("Black")
+    SOLID_BLACK("Black"),
+    SOLID_CUSTOM("Color")
 }
 
 enum class TraceFitMode(val label: String) {
@@ -65,7 +66,8 @@ data class FrameSummary(
 data class OnionSkinState(
     val enabled: Boolean = true,
     val opacity: Float = 0.28f,
-    val showNextFrame: Boolean = false
+    val showNextFrame: Boolean = false,
+    val smartContrast: Boolean = true
 )
 
 data class GridPoint(val x: Int, val y: Int)
@@ -175,6 +177,22 @@ object DefaultPalette {
     )
 
     val canvasPresets: List<Int> = listOf(8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024)
+
+    /** Display-only background colors (never included in exports). */
+    val backdropSwatches: List<Int> = listOf(
+        0xFF334155.toInt(), // Slate
+        0xFF64748B.toInt(), // Steel Grey
+        0xFFCBD5E1.toInt(), // Light Grey
+        0xFFFEF3C7.toInt(), // Warm Cream
+        0xFFBFDBFE.toInt(), // Soft Sky
+        0xFFBBF7D0.toInt(), // Soft Mint
+        0xFFFECDD3.toInt(), // Soft Rose
+        0xFFE9D5FF.toInt(), // Soft Lavender
+        0xFF1E3A5F.toInt(), // Deep Navy
+        0xFF14532D.toInt(), // Forest Green
+        0xFF450A0A.toInt(), // Deep Burgundy
+        0xFF27272A.toInt()  // Graphite
+    )
 }
 
 object CanvasConstraints {
@@ -292,7 +310,14 @@ data class ReferenceImageItem(
     val scale: Float = 1f,
     val offsetXFraction: Float = 0f,
     val offsetYFraction: Float = 0f,
-    val adjustMode: Boolean = false
+    val adjustMode: Boolean = false,
+    val gridSnapLocked: Boolean = false,
+    val detectedCellWidthPx: Float? = null,
+    val detectedCellHeightPx: Float? = null,
+    val detectedOffsetXPx: Float = 0f,
+    val detectedOffsetYPx: Float = 0f,
+    val detectedCols: Int? = null,
+    val detectedRows: Int? = null
 )
 
 enum class ImportPictureTarget(val label: String) {

@@ -88,6 +88,7 @@ fun AnimationSettingsSheetContent(
     onToggleOnionSkin: () -> Unit,
     onSetOnionSkinOpacity: (Float) -> Unit,
     onToggleOnionSkinNextFrame: () -> Unit,
+    onToggleOnionSkinSmartContrast: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val activeFrame = frames.getOrNull(activeFrameIndex)
@@ -610,6 +611,38 @@ fun AnimationSettingsSheetContent(
                                 checkedTrackColor = StudioSky
                             ),
                             modifier = Modifier.testTag("sheet_onion_next_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = StudioHairline.copy(alpha = 0.7f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Contrast Ghost Color",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StudioInk
+                            )
+                            Text(
+                                text = "Uses negative color; falls back to light grey if black is on white",
+                                fontSize = 11.sp,
+                                color = StudioMuted
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = onionSkin.smartContrast,
+                            onCheckedChange = { onToggleOnionSkinSmartContrast() },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF052E16),
+                                checkedTrackColor = StudioMint
+                            ),
+                            modifier = Modifier.testTag("sheet_onion_contrast_switch")
                         )
                     }
                 }

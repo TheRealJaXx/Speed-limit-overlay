@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.data.BoneEngine
+import com.example.data.OnionSkinColorizer
 import com.example.model.BoneInteractionMode
 import com.example.model.BoneRigState
 import com.example.model.CanvasBackdrop
@@ -87,17 +88,20 @@ fun PixelCanvasView(
     onionSkinRevision: Long,
     onionSkinEnabled: Boolean,
     onionSkinShowNext: Boolean = false,
+    onionSkinSmartContrast: Boolean = true,
     onionSkinOpacity: Float,
     selectedTool: PixelTool,
     showGrid: Boolean,
     mirrorMode: MirrorMode,
     backdrop: CanvasBackdrop,
+    backdropCustomColor: Int = 0xFF334155.toInt(),
     referenceImages: List<ReferenceImageItem>,
     referenceBitmaps: Map<String, Bitmap>,
     selection: SelectionState,
     previewPoints: List<GridPoint>,
     previewColor: Int,
     viewResetToken: Int,
+    zoomCommand: Pair<Int, Float>? = null,
     onZoomChanged: (Float) -> Unit,
     onStrokeStart: (Int, Int) -> Unit,
     onStrokeMove: (Int, Int) -> Unit,
@@ -125,6 +129,16 @@ fun PixelCanvasView(
         panX = 0f
         panY = 0f
         onZoomChanged(1f)
+    }
+
+    LaunchedEffect(zoomCommand?.first) {
+        val factor = zoomCommand?.second ?: return@LaunchedEffect
+        val newZoom = (zoom * factor).coerceIn(0.4f, maxZoom)
+        val ratio = if (zoom > 0f) newZoom / zoom else 1f
+        zoom = newZoom
+        panX *= ratio
+        panY *= ratio
+        onZoomChanged(zoom)
     }
 
     val useTiledRender = canvasWidth > CanvasConstraints.TILED_RENDER_THRESHOLD ||
@@ -160,29 +174,56 @@ fun PixelCanvasView(
         map
     }
 
+    val effectiveBgArgb = remember(backdrop, backdropCustomColor) {
+        OnionSkinColorizer.effectiveBackdropArgb(backdrop, backdropCustomColor)
+    }
+
     val flatOnionBitmap: ImageBitmap? = remember(
-        canvasWidth, canvasHeight, onionSkinRevision, onionSkinBuffer != null, useTiledRender
+        canvasWidth,
+        canvasHeight,
+        onionSkinRevision,
+        onionSkinBuffer != null,
+        onionSkinSmartContrast,
+        effectiveBgArgb,
+        useTiledRender
     ) {
         val ghost = onionSkinBuffer ?: return@remember null
         if (useTiledRender) return@remember null
         if (ghost.width != canvasWidth || ghost.height != canvasHeight) return@remember null
         runCatching {
-            Bitmap.createBitmap(ghost.toFlatIntArray(), canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+            val raw = ghost.toFlatIntArray()
+            val pixels = if (onionSkinSmartContrast) {
+                OnionSkinColorizer.colorizeGhostArray(raw, effectiveBgArgb)
+            } else {
+                raw
+            }
+            Bitmap.createBitmap(pixels, canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
                 .asImageBitmap()
         }.getOrNull()
     }
 
     val onionTileBitmaps: Map<Long, ImageBitmap> = remember(
-        canvasWidth, canvasHeight, onionSkinRevision, onionSkinBuffer != null, useTiledRender
+        canvasWidth,
+        canvasHeight,
+        onionSkinRevision,
+        onionSkinBuffer != null,
+        onionSkinSmartContrast,
+        effectiveBgArgb,
+        useTiledRender
     ) {
         val ghost = onionSkinBuffer ?: return@remember emptyMap()
         if (!useTiledRender) return@remember emptyMap()
         val map = HashMap<Long, ImageBitmap>(ghost.allocatedTileCount)
         ghost.forEachOccupiedTile { tx, ty, tilePixels ->
             val key = TiledPixelBuffer.tileKey(tx, ty)
+            val displayPixels = if (onionSkinSmartContrast) {
+                OnionSkinColorizer.colorizeGhostArray(tilePixels, effectiveBgArgb)
+            } else {
+                tilePixels
+            }
             runCatching {
                 map[key] = Bitmap.createBitmap(
-                    tilePixels,
+                    displayPixels,
                     TiledPixelBuffer.TILE_SIZE,
                     TiledPixelBuffer.TILE_SIZE,
                     Bitmap.Config.ARGB_8888
@@ -527,6 +568,7 @@ fun PixelCanvasView(
                     when (backdrop) {
                         CanvasBackdrop.SOLID_WHITE -> drawRect(Color.White, Offset(left, top), Size(drawW, drawH))
                         CanvasBackdrop.SOLID_BLACK -> drawRect(Color.Black, Offset(left, top), Size(drawW, drawH))
+                        CanvasBackdrop.SOLID_CUSTOM -> drawRect(Color(backdropCustomColor), Offset(left, top), Size(drawW, drawH))
                         CanvasBackdrop.CHECKER_DARK, CanvasBackdrop.CHECKER_LIGHT -> {
                             val colA = if (backdrop == CanvasBackdrop.CHECKER_DARK) CheckerDarkA else CheckerLightA
                             val colB = if (backdrop == CanvasBackdrop.CHECKER_DARK) CheckerDarkB else CheckerLightB
