@@ -33,4 +33,7 @@
     <string name="cd_more_actions">More canvas actions</string>
     <string name="cd_back">Go back</string>
     <string name="cd_adjust_trace">Adjust reference image size and placement</string>
+    <string name="cd_resize_selection">Resize selected pixels</string>
+    <string name="selection_resize_title">Resize Selection</string>
+    <string name="selection_resize_note">Uses crisp nearest-neighbor scaling with no blur.</string>
 </resources>

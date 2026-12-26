@@ -3,9 +3,11 @@ package com.example.data
 import com.example.model.CanvasConstraints
 import com.example.model.CropAnchor
 import com.example.model.GridPoint
+import com.example.model.GridRect
 import com.example.model.MemoryCheckResult
 import com.example.model.MirrorMode
 import com.example.model.PixelStrokeDiff
+import com.example.model.SelectionResizeHandle
 import com.example.model.TiledPixelBuffer
 import com.example.model.TiledPixelDiff
 import java.util.ArrayDeque
@@ -776,6 +778,84 @@ object PixelEngine {
             }
         }
         return Triple(out, newW, newH)
+    }
+
+    /**
+     * Crisp nearest-neighbor resize for floating selections. Unlike canvas resizing,
+     * selections may be scaled down to 1×1.
+     */
+    fun resizeSelectionPixels(
+        source: IntArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int
+    ): IntArray {
+        val safeW = dstWidth.coerceAtLeast(1)
+        val safeH = dstHeight.coerceAtLeast(1)
+        val out = IntArray(safeW * safeH)
+        if (srcWidth <= 0 || srcHeight <= 0 || source.size < srcWidth * srcHeight) {
+            return out
+        }
+        if (safeW == srcWidth && safeH == srcHeight) {
+            System.arraycopy(source, 0, out, 0, out.size)
+            return out
+        }
+        for (y in 0 until safeH) {
+            val sy = ((y + 0.5) * srcHeight / safeH).toInt().coerceIn(0, srcHeight - 1)
+            val srcRow = sy * srcWidth
+            val dstRow = y * safeW
+            for (x in 0 until safeW) {
+                val sx = ((x + 0.5) * srcWidth / safeW).toInt().coerceIn(0, srcWidth - 1)
+                out[dstRow + x] = source[srcRow + sx]
+            }
+        }
+        return out
+    }
+
+    /**
+     * Computes a resized selection rectangle keeping the opposite corner strictly anchored.
+     * Coordinates are inclusive cell edges mapped into canvas bounds [0, maxWidth) × [0, maxHeight).
+     */
+    fun computeCornerResizedRect(
+        anchorRect: GridRect,
+        handle: SelectionResizeHandle,
+        targetGridX: Int,
+        targetGridY: Int,
+        maxWidth: Int,
+        maxHeight: Int
+    ): GridRect {
+        val lastX = (maxWidth - 1).coerceAtLeast(0)
+        val lastY = (maxHeight - 1).coerceAtLeast(0)
+        val clampedX = targetGridX.coerceIn(0, lastX)
+        val clampedY = targetGridY.coerceIn(0, lastY)
+        val anchorRight = (anchorRect.right - 1).coerceIn(0, lastX)
+        val anchorBottom = (anchorRect.bottom - 1).coerceIn(0, lastY)
+        val anchorLeft = anchorRect.x.coerceIn(0, lastX)
+        val anchorTop = anchorRect.y.coerceIn(0, lastY)
+
+        return when (handle) {
+            SelectionResizeHandle.TOP_LEFT -> {
+                val newLeft = min(clampedX, anchorRight)
+                val newTop = min(clampedY, anchorBottom)
+                GridRect(newLeft, newTop, (anchorRight - newLeft) + 1, (anchorBottom - newTop) + 1)
+            }
+            SelectionResizeHandle.TOP_RIGHT -> {
+                val newRight = max(clampedX, anchorLeft)
+                val newTop = min(clampedY, anchorBottom)
+                GridRect(anchorLeft, newTop, (newRight - anchorLeft) + 1, (anchorBottom - newTop) + 1)
+            }
+            SelectionResizeHandle.BOTTOM_LEFT -> {
+                val newLeft = min(clampedX, anchorRight)
+                val newBottom = max(clampedY, anchorTop)
+                GridRect(newLeft, anchorTop, (anchorRight - newLeft) + 1, (newBottom - anchorTop) + 1)
+            }
+            SelectionResizeHandle.BOTTOM_RIGHT -> {
+                val newRight = max(clampedX, anchorLeft)
+                val newBottom = max(clampedY, anchorTop)
+                GridRect(anchorLeft, anchorTop, (newRight - anchorLeft) + 1, (newBottom - anchorTop) + 1)
+            }
+        }
     }
 
     /**

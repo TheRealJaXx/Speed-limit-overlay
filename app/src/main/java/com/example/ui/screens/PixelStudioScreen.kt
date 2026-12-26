@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -124,6 +125,7 @@ import com.example.model.ExportScalePreset
 import com.example.model.ImportPictureTarget
 import com.example.model.MirrorMode
 import com.example.model.PixelTool
+import com.example.model.SelectionResizeHandle
 import com.example.model.TemplateAnimationType
 import com.example.model.TiledPixelBuffer
 import com.example.model.TraceFitMode
@@ -131,6 +133,7 @@ import com.example.ui.PixelStudioUiState
 import com.example.ui.components.AnimationSettingsSheetContent
 import com.example.ui.components.BonesSheetContent
 import com.example.ui.components.CanvasSizeSheetContent
+import com.example.ui.components.SelectionResizeSheetContent
 import com.example.ui.components.TemplatesSheetContent
 import com.example.ui.components.ColorPickerSheetContent
 import com.example.ui.components.ExportSheetContent
@@ -155,7 +158,7 @@ import com.example.ui.theme.StudioSky
 import com.example.ui.theme.StudioSkyDark
 import kotlin.math.roundToInt
 
-private enum class StudioSheet { NONE, PROJECTS, SIZE, LAYERS, TRACE, COLOR, ANIMATION, BONES, TEMPLATES, EXPORT }
+private enum class StudioSheet { NONE, PROJECTS, SIZE, LAYERS, TRACE, COLOR, ANIMATION, BONES, TEMPLATES, EXPORT, SELECTION_RESIZE }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -219,6 +222,11 @@ fun PixelStudioScreen(
     onFlipSelectionH: () -> Unit,
     onFlipSelectionV: () -> Unit,
     onRotateSelection90: () -> Unit,
+    onResizeSelection: (Int, Int, Boolean) -> Unit = { _, _, _ -> },
+    onGetSelectionOriginalSize: () -> Pair<Int, Int> = { 1 to 1 },
+    onBeginSelectionResize: (SelectionResizeHandle) -> Unit = {},
+    onDragSelectionResize: (Int, Int) -> Unit = { _, _ -> },
+    onEndSelectionResize: () -> Unit = {},
     onDeleteSelection: () -> Unit,
     onApplySelection: () -> Unit,
     onClearSelection: () -> Unit,
@@ -409,7 +417,10 @@ fun PixelStudioScreen(
                                 boneRig = uiState.boneRig,
                                 onBeginBoneDrag = onBeginBoneDrag,
                                 onDragBone = onDragBone,
-                                onEndBoneDrag = onEndBoneDrag
+                                onEndBoneDrag = onEndBoneDrag,
+                                onBeginSelectionResize = onBeginSelectionResize,
+                                onDragSelectionResize = onDragSelectionResize,
+                                onEndSelectionResize = onEndSelectionResize
                             )
                             CanvasOverlayBadges(
                                 uiState = uiState,
@@ -434,6 +445,7 @@ fun PixelStudioScreen(
                                 onFlipSelectionH = onFlipSelectionH,
                                 onFlipSelectionV = onFlipSelectionV,
                                 onRotateSelection90 = onRotateSelection90,
+                                onOpenResizeSelection = { activeSheet = StudioSheet.SELECTION_RESIZE },
                                 onDeleteSelection = onDeleteSelection,
                                 onApplySelection = onApplySelection,
                                 onClearSelection = onClearSelection
@@ -511,7 +523,10 @@ fun PixelStudioScreen(
                             boneRig = uiState.boneRig,
                             onBeginBoneDrag = onBeginBoneDrag,
                             onDragBone = onDragBone,
-                            onEndBoneDrag = onEndBoneDrag
+                            onEndBoneDrag = onEndBoneDrag,
+                            onBeginSelectionResize = onBeginSelectionResize,
+                            onDragSelectionResize = onDragSelectionResize,
+                            onEndSelectionResize = onEndSelectionResize
                         )
                         CanvasOverlayBadges(
                             uiState = uiState,
@@ -536,6 +551,7 @@ fun PixelStudioScreen(
                             onFlipSelectionH = onFlipSelectionH,
                             onFlipSelectionV = onFlipSelectionV,
                             onRotateSelection90 = onRotateSelection90,
+                            onOpenResizeSelection = { activeSheet = StudioSheet.SELECTION_RESIZE },
                             onDeleteSelection = onDeleteSelection,
                             onApplySelection = onApplySelection,
                             onClearSelection = onClearSelection
@@ -777,6 +793,27 @@ fun PixelStudioScreen(
                         onDismiss = { activeSheet = StudioSheet.NONE }
                     )
                 }
+                StudioSheet.SELECTION_RESIZE -> {
+                    val selRect = uiState.selection.floating?.let { it.width to it.height }
+                        ?: uiState.selection.rect?.let { it.width to it.height }
+                        ?: (1 to 1)
+                    val origSize = remember(uiState.selection.floating?.revision, uiState.selection.rect) {
+                        onGetSelectionOriginalSize()
+                    }
+                    SelectionResizeSheetContent(
+                        currentWidth = selRect.first,
+                        currentHeight = selRect.second,
+                        originalWidth = origSize.first,
+                        originalHeight = origSize.second,
+                        canvasWidth = uiState.canvasWidth,
+                        canvasHeight = uiState.canvasHeight,
+                        onApply = { targetW, targetH, keepCenter ->
+                            onResizeSelection(targetW, targetH, keepCenter)
+                            activeSheet = StudioSheet.NONE
+                        },
+                        onDismiss = { activeSheet = StudioSheet.NONE }
+                    )
+                }
                 StudioSheet.NONE -> Unit
             }
         }
@@ -935,6 +972,7 @@ private fun CanvasOverlayBadges(
     onFlipSelectionH: () -> Unit,
     onFlipSelectionV: () -> Unit,
     onRotateSelection90: () -> Unit,
+    onOpenResizeSelection: () -> Unit,
     onDeleteSelection: () -> Unit,
     onApplySelection: () -> Unit,
     onClearSelection: () -> Unit
@@ -1072,6 +1110,7 @@ private fun CanvasOverlayBadges(
                 onFlipH = onFlipSelectionH,
                 onFlipV = onFlipSelectionV,
                 onRotate90 = onRotateSelection90,
+                onResize = onOpenResizeSelection,
                 onDelete = onDeleteSelection,
                 onApply = onApplySelection,
                 onClear = onClearSelection
@@ -1150,6 +1189,7 @@ private fun SelectionActionBar(
     onFlipH: () -> Unit,
     onFlipV: () -> Unit,
     onRotate90: () -> Unit,
+    onResize: () -> Unit,
     onDelete: () -> Unit,
     onApply: () -> Unit,
     onClear: () -> Unit
@@ -1186,6 +1226,18 @@ private fun SelectionActionBar(
                 }
                 IconButton(onClick = onRotate90, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Default.RotateRight, contentDescription = "Rotate selection 90 degrees", tint = StudioSky)
+                }
+                IconButton(
+                    onClick = onResize,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("selection_resize_button")
+                ) {
+                    Icon(
+                        Icons.Default.OpenInFull,
+                        contentDescription = stringResource(R.string.cd_resize_selection),
+                        tint = StudioSky
+                    )
                 }
                 IconButton(onClick = onDelete, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Default.Delete, contentDescription = "Delete selected pixels", tint = StudioCoral)

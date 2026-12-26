@@ -55,6 +55,7 @@ import com.example.model.GridPoint
 import com.example.model.MirrorMode
 import com.example.model.PixelTool
 import com.example.model.ReferenceImageItem
+import com.example.model.SelectionResizeHandle
 import com.example.model.SelectionState
 import com.example.model.TiledPixelBuffer
 import com.example.model.TraceFitMode
@@ -112,6 +113,9 @@ fun PixelCanvasView(
     onBeginBoneDrag: (boneId: String, isPivotHandle: Boolean, canvasX: Float, canvasY: Float) -> Unit = { _, _, _, _ -> },
     onDragBone: (canvasX: Float, canvasY: Float) -> Unit = { _, _ -> },
     onEndBoneDrag: () -> Unit = {},
+    onBeginSelectionResize: (SelectionResizeHandle) -> Unit = {},
+    onDragSelectionResize: (gridX: Int, gridY: Int) -> Unit = { _, _ -> },
+    onEndSelectionResize: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -296,8 +300,14 @@ fun PixelCanvasView(
     val latestOnBeginBoneDrag by rememberUpdatedState(onBeginBoneDrag)
     val latestOnDragBone by rememberUpdatedState(onDragBone)
     val latestOnEndBoneDrag by rememberUpdatedState(onEndBoneDrag)
+    val latestSelection by rememberUpdatedState(selection)
+    val latestOnBeginSelectionResize by rememberUpdatedState(onBeginSelectionResize)
+    val latestOnDragSelectionResize by rememberUpdatedState(onDragSelectionResize)
+    val latestOnEndSelectionResize by rememberUpdatedState(onEndSelectionResize)
     val pivotHitRadiusPx = with(density) { 24.dp.toPx() }
     val boneHitRadiusPx = with(density) { 22.dp.toPx() }
+    val selectionHandleHitRadiusPx = with(density) { 22.dp.toPx() }
+    val selectionHandleRadiusPx = with(density) { 6.dp.toPx() }
     val latestWidth by rememberUpdatedState(canvasWidth)
     val latestHeight by rememberUpdatedState(canvasHeight)
     val latestMaxZoom by rememberUpdatedState(maxZoom)
@@ -345,6 +355,7 @@ fun PixelCanvasView(
                         var multiTouchActive = false
                         var drawingStarted = false
                         var boneDragStarted = false
+                        var selectionResizeStarted = false
                         var lastCellX = -1
                         var lastCellY = -1
 
@@ -402,14 +413,54 @@ fun PixelCanvasView(
                                 }
                             }
                         } else if (!latestTraceAdjust && latestTool != PixelTool.PAN) {
-                            val startCell = screenToCell(firstDown.position)
-                            if (startCell != null) {
-                                drawingStarted = true
-                                lastCellX = startCell.x
-                                lastCellY = startCell.y
-                                lastHoveredCell = startCell
-                                latestOnStart(startCell.x, startCell.y)
+                            val selRect = latestSelection.rect
+                            val cs = latestCellSize
+                            var hitHandle: SelectionResizeHandle? = null
+                            if (latestTool == PixelTool.SELECT && selRect != null && cs > 0f) {
+                                val sx = latestOriginX + selRect.x * cs
+                                val sy = latestOriginY + selRect.y * cs
+                                val sr = sx + selRect.width * cs
+                                val sb = sy + selRect.height * cs
+                                val corners = listOf(
+                                    SelectionResizeHandle.TOP_LEFT to Offset(sx, sy),
+                                    SelectionResizeHandle.TOP_RIGHT to Offset(sr, sy),
+                                    SelectionResizeHandle.BOTTOM_LEFT to Offset(sx, sb),
+                                    SelectionResizeHandle.BOTTOM_RIGHT to Offset(sr, sb)
+                                )
+                                // Shrink effective hit radius slightly when box is tiny so dragging its interior still moves it
+                                val maxSafeRadius = min(
+                                    selectionHandleHitRadiusPx,
+                                    max(10f, min(selRect.width * cs, selRect.height * cs) * 0.42f)
+                                )
+                                var bestDist = maxSafeRadius
+                                for ((handle, pt) in corners) {
+                                    val d = hypot(firstDown.position.x - pt.x, firstDown.position.y - pt.y)
+                                    if (d <= bestDist) {
+                                        bestDist = d
+                                        hitHandle = handle
+                                    }
+                                }
+                            }
+                            if (hitHandle != null) {
+                                selectionResizeStarted = true
+                                val gx = floor((firstDown.position.x - latestOriginX) / cs).toInt()
+                                    .coerceIn(0, latestWidth - 1)
+                                val gy = floor((firstDown.position.y - latestOriginY) / cs).toInt()
+                                    .coerceIn(0, latestHeight - 1)
+                                lastCellX = gx
+                                lastCellY = gy
+                                latestOnBeginSelectionResize(hitHandle)
                                 firstDown.consume()
+                            } else {
+                                val startCell = screenToCell(firstDown.position)
+                                if (startCell != null) {
+                                    drawingStarted = true
+                                    lastCellX = startCell.x
+                                    lastCellY = startCell.y
+                                    lastHoveredCell = startCell
+                                    latestOnStart(startCell.x, startCell.y)
+                                    firstDown.consume()
+                                }
                             }
                         }
 
@@ -429,6 +480,10 @@ fun PixelCanvasView(
                                     if (boneDragStarted) {
                                         latestOnEndBoneDrag()
                                         boneDragStarted = false
+                                    }
+                                    if (selectionResizeStarted) {
+                                        latestOnEndSelectionResize()
+                                        selectionResizeStarted = false
                                     }
                                 }
                                 val zoomChange = event.calculateZoom()
@@ -457,6 +512,20 @@ fun PixelCanvasView(
                                         val cx = (pointer.position.x - latestOriginX) / cs
                                         val cy = (pointer.position.y - latestOriginY) / cs
                                         latestOnDragBone(cx, cy)
+                                    }
+                                    pointer.consume()
+                                } else if (selectionResizeStarted) {
+                                    val cs = latestCellSize
+                                    if (cs > 0f) {
+                                        val gx = floor((pointer.position.x - latestOriginX) / cs).toInt()
+                                            .coerceIn(0, latestWidth - 1)
+                                        val gy = floor((pointer.position.y - latestOriginY) / cs).toInt()
+                                            .coerceIn(0, latestHeight - 1)
+                                        if (gx != lastCellX || gy != lastCellY) {
+                                            lastCellX = gx
+                                            lastCellY = gy
+                                            latestOnDragSelectionResize(gx, gy)
+                                        }
                                     }
                                     pointer.consume()
                                 } else if (latestTraceAdjust) {
@@ -497,6 +566,9 @@ fun PixelCanvasView(
 
                         if (boneDragStarted && !multiTouchActive) {
                             latestOnEndBoneDrag()
+                        }
+                        if (selectionResizeStarted && !multiTouchActive) {
+                            latestOnEndSelectionResize()
                         }
                         if (drawingStarted && !multiTouchActive) {
                             latestOnEnd()
@@ -750,6 +822,32 @@ fun PixelCanvasView(
                                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                             )
                         )
+                        if (selectedTool == PixelTool.SELECT && !isAdjustingAnyRef && !boneRig.boneModeActive) {
+                            val corners = listOf(
+                                Offset(sx, sy),
+                                Offset(sx + sw, sy),
+                                Offset(sx, sy + sh),
+                                Offset(sx + sw, sy + sh)
+                            )
+                            corners.forEach { corner ->
+                                drawCircle(
+                                    color = Color.Black.copy(alpha = 0.6f),
+                                    radius = selectionHandleRadiusPx + 1.5f,
+                                    center = corner
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = selectionHandleRadiusPx,
+                                    center = corner
+                                )
+                                drawCircle(
+                                    color = StudioSky,
+                                    radius = selectionHandleRadiusPx,
+                                    center = corner,
+                                    style = Stroke(width = 2.5f)
+                                )
+                            }
+                        }
                     }
 
                     // 5. Pixel Grid Lines (viewport-culled so 1024+ canvases stay blazingly fast)

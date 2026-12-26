@@ -300,6 +300,13 @@ data class SelectionState(
     val hasSelection: Boolean get() = rect != null || floating != null
 }
 
+enum class SelectionResizeHandle {
+    TOP_LEFT,
+    TOP_RIGHT,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT
+}
+
 data class ReferenceImageItem(
     val id: String,
     val name: String,

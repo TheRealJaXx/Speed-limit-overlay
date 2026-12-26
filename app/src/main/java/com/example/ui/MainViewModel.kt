@@ -49,6 +49,7 @@ import com.example.model.PixelTool
 import com.example.model.ProjectMeta
 import com.example.model.ReferenceImageItem
 import com.example.model.SavedPalette
+import com.example.model.SelectionResizeHandle
 import com.example.model.SelectionState
 import com.example.model.TiledPixelBuffer
 import com.example.model.TiledPixelDiff
@@ -415,6 +416,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var selectDragStart: GridPoint? = null
     private var movingFloating = false
     private var moveLastGridPoint: GridPoint? = null
+    private var selectionResizeSource: ClipboardData? = null
+    private var activeResizeHandle: SelectionResizeHandle? = null
+    private var resizeAnchorRect: GridRect? = null
     private var clipboard: ClipboardData? = null
     private var nextFloatingRev = 1L
 
@@ -1593,6 +1597,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             y = rect.y,
             revision = nextFloatingRev++
         )
+        selectionResizeSource = ClipboardData(px.copyOf(), rect.width, rect.height)
         _uiState.update {
             it.copy(
                 selection = it.selection.copy(rect = rect, floating = floating),
@@ -1649,6 +1654,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             scheduleAutoSave()
         }
         val placedRect = GridRect(floating.x, floating.y, floating.width, floating.height)
+        selectionResizeSource = null
+        activeResizeHandle = null
+        resizeAnchorRect = null
         _uiState.update { it.copy(selection = it.selection.copy(rect = placedRect, floating = null)) }
     }
 
@@ -1659,6 +1667,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearSelection(commitFirst: Boolean = true) {
         if (commitFirst) commitFloatingIfNeeded()
+        selectionResizeSource = null
+        activeResizeHandle = null
+        resizeAnchorRect = null
         _uiState.update { it.copy(selection = it.selection.copy(rect = null, floating = null)) }
     }
 
@@ -1706,6 +1717,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             y = startY,
             revision = nextFloatingRev++
         )
+        selectionResizeSource = ClipboardData(clip.pixels.copyOf(), clip.width, clip.height)
         _uiState.update {
             it.copy(
                 selectedTool = PixelTool.SELECT,
@@ -1723,6 +1735,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ensureFloatingForTransform()
         val fl = _uiState.value.selection.floating ?: return
         val next = PixelEngine.flipPixelsHorizontal(fl.pixels, fl.width, fl.height)
+        selectionResizeSource = ClipboardData(next.copyOf(), fl.width, fl.height)
         updateFloating(fl.copy(pixels = next, revision = nextFloatingRev++))
     }
 
@@ -1730,6 +1743,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ensureFloatingForTransform()
         val fl = _uiState.value.selection.floating ?: return
         val next = PixelEngine.flipPixelsVertical(fl.pixels, fl.width, fl.height)
+        selectionResizeSource = ClipboardData(next.copyOf(), fl.width, fl.height)
         updateFloating(fl.copy(pixels = next, revision = nextFloatingRev++))
     }
 
@@ -1741,7 +1755,133 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cy = fl.y + fl.height / 2
         val newX = (cx - newW / 2).coerceIn(0, (_uiState.value.canvasWidth - 1).coerceAtLeast(0))
         val newY = (cy - newH / 2).coerceIn(0, (_uiState.value.canvasHeight - 1).coerceAtLeast(0))
+        selectionResizeSource = ClipboardData(rotated.copyOf(), newW, newH)
         updateFloating(FloatingSelection(rotated, newW, newH, newX, newY, nextFloatingRev++))
+    }
+
+    fun currentSelectionOriginalSize(): Pair<Int, Int> {
+        val src = selectionResizeSource
+        if (src != null) return src.width to src.height
+        val fl = _uiState.value.selection.floating
+        if (fl != null) return fl.width to fl.height
+        val rect = _uiState.value.selection.rect
+        if (rect != null) return rect.width to rect.height
+        return 1 to 1
+    }
+
+    fun beginSelectionResize(handle: SelectionResizeHandle) {
+        if (isActiveLayerLocked()) {
+            emitMessage("Layer is locked")
+            return
+        }
+        val sel = _uiState.value.selection
+        val rect = sel.floating?.let { GridRect(it.x, it.y, it.width, it.height) } ?: sel.rect ?: return
+        if (sel.floating == null) {
+            liftRectIntoFloating(rect)
+        }
+        val fl = _uiState.value.selection.floating ?: run {
+            emitMessage("No pixels inside selection to resize")
+            return
+        }
+        if (selectionResizeSource == null) {
+            selectionResizeSource = ClipboardData(fl.pixels.copyOf(), fl.width, fl.height)
+        }
+        activeResizeHandle = handle
+        resizeAnchorRect = GridRect(fl.x, fl.y, fl.width, fl.height)
+    }
+
+    fun updateSelectionResize(gridX: Int, gridY: Int) {
+        val handle = activeResizeHandle ?: return
+        val anchor = resizeAnchorRect ?: return
+        val fl = _uiState.value.selection.floating ?: return
+        val src = selectionResizeSource ?: ClipboardData(fl.pixels.copyOf(), fl.width, fl.height).also {
+            selectionResizeSource = it
+        }
+        val state = _uiState.value
+        val nextRect = PixelEngine.computeCornerResizedRect(
+            anchorRect = anchor,
+            handle = handle,
+            targetGridX = gridX,
+            targetGridY = gridY,
+            maxWidth = state.canvasWidth,
+            maxHeight = state.canvasHeight
+        )
+        if (nextRect.x == fl.x && nextRect.y == fl.y &&
+            nextRect.width == fl.width && nextRect.height == fl.height
+        ) {
+            return
+        }
+        val scaled = PixelEngine.resizeSelectionPixels(
+            source = src.pixels,
+            srcWidth = src.width,
+            srcHeight = src.height,
+            dstWidth = nextRect.width,
+            dstHeight = nextRect.height
+        )
+        updateFloating(
+            FloatingSelection(
+                pixels = scaled,
+                width = nextRect.width,
+                height = nextRect.height,
+                x = nextRect.x,
+                y = nextRect.y,
+                revision = nextFloatingRev++
+            )
+        )
+    }
+
+    fun endSelectionResize() {
+        activeResizeHandle = null
+        resizeAnchorRect = null
+    }
+
+    fun resizeSelection(targetWidth: Int, targetHeight: Int, keepCenter: Boolean = true) {
+        if (isActiveLayerLocked()) {
+            emitMessage("Layer is locked")
+            return
+        }
+        ensureFloatingForTransform()
+        val fl = _uiState.value.selection.floating ?: run {
+            emitMessage("Select pixels to resize first")
+            return
+        }
+        val src = selectionResizeSource ?: ClipboardData(fl.pixels.copyOf(), fl.width, fl.height).also {
+            selectionResizeSource = it
+        }
+        val state = _uiState.value
+        val maxDim = kotlin.math.min(kotlin.math.max(kotlin.math.max(state.canvasWidth, state.canvasHeight) * 2, 256), 1024)
+        val safeW = targetWidth.coerceIn(1, maxDim)
+        val safeH = targetHeight.coerceIn(1, maxDim)
+        val scaled = PixelEngine.resizeSelectionPixels(
+            source = src.pixels,
+            srcWidth = src.width,
+            srcHeight = src.height,
+            dstWidth = safeW,
+            dstHeight = safeH
+        )
+        val newX = if (keepCenter) {
+            val cx = fl.x + fl.width / 2f
+            (cx - safeW / 2f).toInt()
+        } else {
+            fl.x
+        }
+        val newY = if (keepCenter) {
+            val cy = fl.y + fl.height / 2f
+            (cy - safeH / 2f).toInt()
+        } else {
+            fl.y
+        }
+        updateFloating(
+            FloatingSelection(
+                pixels = scaled,
+                width = safeW,
+                height = safeH,
+                x = newX,
+                y = newY,
+                revision = nextFloatingRev++
+            )
+        )
+        emitMessage("Resized selection to ${safeW}×${safeH} px — drag to move, then tap Apply")
     }
 
     fun deleteSelection() {
@@ -1751,6 +1891,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val sel = _uiState.value.selection
         if (sel.floating != null) {
+            selectionResizeSource = null
+            activeResizeHandle = null
+            resizeAnchorRect = null
             _uiState.update { it.copy(selection = it.selection.copy(rect = null, floating = null)) }
             scheduleAutoSave()
             emitMessage("Deleted selection")
@@ -1780,6 +1923,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notifyCanvasChanged(null)
             scheduleAutoSave()
         }
+        selectionResizeSource = null
+        activeResizeHandle = null
+        resizeAnchorRect = null
         _uiState.update { it.copy(selection = it.selection.copy(rect = null, floating = null)) }
         emitMessage("Cleared selection")
     }
@@ -1849,6 +1995,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 selectDragActive = true
                 selectDragStart = GridPoint(x, y)
+                selectionResizeSource = null
+                activeResizeHandle = null
+                resizeAnchorRect = null
                 _uiState.update {
                     it.copy(
                         selection = it.selection.copy(rect = GridRect(x, y, 1, 1), floating = null),
@@ -2053,6 +2202,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         movingFloating = false
         moveLastGridPoint = null
+        activeResizeHandle = null
+        resizeAnchorRect = null
         selectDragActive = false
         selectDragStart = null
         shapeStartPoint = null
